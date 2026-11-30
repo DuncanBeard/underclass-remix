@@ -1,0 +1,35 @@
+# AGENTS.md
+
+This repository builds ghuntley/underclass with local patches, as a Nix package, NixOS module, and
+OCI image. It holds no upstream source: upstream is the `underclass` flake input, pinned in
+`flake.lock`. Read README.md before changing the build or CI.
+
+## Changing underclass
+
+Upstream code changes only through `third_party/underclass/*.patch`, and those files are always
+generated: run `scripts/refresh-patches.sh`, commit on the `remix` branch in
+`.patch-work/underclass`, then run `scripts/refresh-patches.sh --export`. CI fails when the committed
+patches differ from that export.
+
+- Patch content follows upstream's own AGENTS.md, CONTRACTS, and testing policy (unit tests, Hegel
+  properties, `@cc` code contracts). Read them in `.patch-work/underclass`.
+- Patches change `src/` and `tests/` only. Keep `Cargo.lock` unchanged: `overrideAttrs` reuses
+  upstream's vendored dependencies.
+- A patch change without an upstream bump also increments `revision` in `nix/publish.json`, because
+  published image tags are immutable.
+
+## Verifying
+
+- `nix flake check -L --accept-flake-config`: the patched build, the System One probe and its
+  negative control, the image checks, and upstream's NixOS VM test (needs KVM).
+- In `.patch-work/underclass`: `nix develop --no-pure-eval -c bash -c 'cargo fmt --check && cargo test --locked'`.
+- `bash tests/container-smoke.sh <image:tag>` after `docker load < $(nix build --print-out-paths .#dockerImage)`.
+
+A probe or smoke assertion is only useful if stock upstream fails it. Keep each new assertion
+failing on `underclass-unpatched`.
+
+## Vendored image
+
+`nix/docker.nix` is an unchanged copy of upstream's `lib.mkDockerImage`. Keep it identical to
+upstream, and delete it once the pinned upstream exports `lib.mkDockerImage` (flake.nix then uses
+upstream's).

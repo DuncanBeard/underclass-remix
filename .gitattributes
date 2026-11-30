@@ -1,0 +1,3 @@
+# Nix applies these byte for byte; a CRLF checkout would break every patch and script.
+* text=auto eol=lf
+*.patch -text

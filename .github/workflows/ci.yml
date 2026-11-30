@@ -1,0 +1,174 @@
+# Nix is the only builder. PRs and main: flake checks (patched build, System One probe plus its
+# negative control against stock upstream, image checks, upstream's NixOS VM test), the container
+# smoke test, and upstream's own Rust tests on the patched tree. Main, when PUBLISH_IMAGE is
+# "true": push the Nix-built image to GHCR per architecture, then the multi-arch tags.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  nix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Enable KVM for the NixOS VM test
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+            accept-flake-config = true
+
+      - name: nix flake check
+        run: nix flake check -L
+
+      - name: Container smoke test
+        run: |
+          nix build .#dockerImage -o image
+          ref=$(docker load < image | sed -n 's/^Loaded image: //p')
+          bash tests/container-smoke.sh "$ref"
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            accept-flake-config = true
+
+      # Also proves the committed patches are exactly what the stack exports.
+      - name: Apply the patches to the pinned upstream
+        run: |
+          scripts/refresh-patches.sh
+          git diff --exit-code -- third_party ||
+            { echo "::error::third_party/underclass is not in exported form; run scripts/refresh-patches.sh"; exit 1; }
+
+      # Upstream builds with doCheck = false: hegeltest compiles its engine with a nested cargo
+      # that downloads, which the Nix sandbox forbids. So the tests run in upstream's dev shell.
+      - name: cargo fmt --check and cargo test (upstream's dev shell)
+        working-directory: .patch-work/underclass
+        run: nix develop --no-pure-eval -c bash -c 'cargo fmt --check && cargo test --locked'
+
+  plan:
+    needs: [nix, rust]
+    # PUBLISH_IMAGE is a repository variable kill switch: publishing is off until it is "true".
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUBLISH_IMAGE == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.plan.outputs.image }}
+      tag: ${{ steps.plan.outputs.tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          image=$(jq -r .image nix/publish.json)
+          tag="$(jq -r .nodes.underclass.locked.rev flake.lock | cut -c1-7)-remix.$(jq -r .revision nix/publish.json)"
+          amd64='{"system":"x86_64-linux","arch":"amd64","runner":"ubuntu-latest"}'
+          arm64='{"system":"aarch64-linux","arch":"arm64","runner":"ubuntu-24.04-arm"}'
+          # GitHub's hosted arm64 runners are free for public repositories only.
+          if [ "$PRIVATE" = true ]; then matrix="[$amd64]"; else matrix="[$amd64,$arm64]"; fi
+          {
+            echo "image=$image"
+            echo "tag=$tag"
+            echo "matrix=$matrix"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  publish:
+    needs: plan
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.image }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      ARCH: ${{ matrix.arch }}
+      SYSTEM: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            accept-flake-config = true
+
+      - name: Build the image
+        run: |
+          nix build ".#packages.$SYSTEM.dockerImage" -o image
+          built=$(nix eval --raw ".#packages.$SYSTEM.underclass.imageTag")
+          [ "$built" = "$TAG" ] || { echo "::error::image tag $built differs from planned $TAG"; exit 1; }
+
+      # Same tag + same image config = no-op. Same tag + different image means the patches changed
+      # without bumping nix/publish.json `revision`: refuse rather than overwrite a published tag.
+      - name: Push ${{ matrix.arch }}
+        env:
+          CREDS: ${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The source is our own local archive; the trust policy only gates where images come from.
+          printf '{"default":[{"type":"insecureAcceptAnything"}]}' > "$RUNNER_TEMP/policy.json"
+          skopeo() { nix develop -c skopeo --policy "$RUNNER_TEMP/policy.json" "$@"; }
+          ref="docker://$IMAGE:$TAG-$ARCH"
+          local_config=$(skopeo inspect --raw --config docker-archive:image | sha256sum | cut -d' ' -f1)
+          if skopeo inspect --raw --creds "$CREDS" "$ref" >/dev/null 2>&1; then
+            remote_config=$(skopeo inspect --raw --config --creds "$CREDS" "$ref" | sha256sum | cut -d' ' -f1)
+            if [ "$remote_config" = "$local_config" ]; then
+              echo "::notice::$IMAGE:$TAG-$ARCH is already published with this image; nothing to do"
+              exit 0
+            fi
+            echo "::error::$IMAGE:$TAG-$ARCH exists with a different image. Bump revision in nix/publish.json."
+            exit 1
+          fi
+          skopeo copy --dest-creds "$CREDS" docker-archive:image "$ref"
+          echo "::notice::pushed $IMAGE:$TAG-$ARCH"
+
+  manifest:
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    env:
+      IMAGE: ${{ needs.plan.outputs.image }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      MATRIX: ${{ needs.plan.outputs.matrix }}
+    steps:
+      - name: Multi-arch tags
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          mapfile -t sources < <(jq -r --arg ref "$IMAGE:$TAG" '.[] | "\($ref)-\(.arch)"' <<< "$MATRIX")
+          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:latest" "${sources[@]}"
+          echo "::notice::published $IMAGE:$TAG and $IMAGE:latest (${sources[*]##*-})"

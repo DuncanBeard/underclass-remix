@@ -1,0 +1,751 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Duncan Beard <duncanbeard@microsoft.com>
+Date: Mon, 30 Nov 2026 18:37:57 -0500
+Subject: [PATCH] Serve Copilot's System One classifiers on /v1/systemone
+
+A third request surface, SystemOne, routes POST /v1/systemone and a root
+/systemone alias to Copilot, the only backend that declares it. Decision
+models stay out of every catalog, so they fall back to Copilot and /v1/models
+keeps listing chat models only. Requests go upstream to /v1/systemone with no
+sticky key.
+
+forward_body_verbatim takes the endpoint: Copilot forwards System One bodies
+byte for byte, because re-serializing sorts JSON keys and the answers depend
+on their order. A System One request body's "stream": true no longer makes the
+response a stream, so its JSON usage is counted.
+
+classify_endpoint lets a backend classify an error by the endpoint that
+returned it. Copilot maps a System One 401/403 to a model-scoped cooldown, so
+an account refused the classifier stays healthy and keeps serving chat; the
+failover-bounded-by-accounts contract now routes a second 401/403 through it.
+---
+ src/claude.rs       |   4 +-
+ src/copilot.rs      |  92 +++++++++++++++++++++-
+ src/main.rs         |  10 ++-
+ src/models.rs       |   3 +
+ src/provider.rs     |  21 ++++-
+ src/proxy.rs        |  72 +++++++++++++++---
+ tests/e2e.rs        | 182 +++++++++++++++++++++++++++++++++++++++++++-
+ tests/properties.rs |  73 ++++++++++++++----
+ 8 files changed, 417 insertions(+), 40 deletions(-)
+
+diff --git a/src/claude.rs b/src/claude.rs
+index c755492..fe8644b 100644
+--- a/src/claude.rs
++++ b/src/claude.rs
+@@ -1110,8 +1110,8 @@ impl Backend for ClaudeBackend {
+     }
+ 
+     /// The request body carries the identity and billing blocks Anthropic checks, so it is
+-    /// forwarded byte for byte.
+-    fn forward_body_verbatim(&self) -> bool {
++    /// forwarded byte for byte on every endpoint.
++    fn forward_body_verbatim(&self, _endpoint: &str) -> bool {
+         true
+     }
+ 
+diff --git a/src/copilot.rs b/src/copilot.rs
+index 67cc163..8adefdf 100644
+--- a/src/copilot.rs
++++ b/src/copilot.rs
+@@ -353,6 +353,12 @@ pub struct CopilotBackend {
+     pub cooldown_ms: i64,
+ }
+ 
++/// Whether an endpoint is the System One classifier API: `/v1/systemone`, or the root
++/// `/systemone` alias.
++fn is_system_one(endpoint: &str) -> bool {
++    endpoint.ends_with("/systemone")
++}
++
+ impl CopilotBackend {
+     fn base_for(&self, account: &Account) -> String {
+         api_base(account)
+@@ -393,8 +399,40 @@ impl Backend for CopilotBackend {
+         BackendId::Copilot
+     }
+ 
++    /// @cc [owner:ghuntley,label:pool] copilot-surfaces
++    /// Copilot MUST declare both the `OpenAI` and the `SystemOne` surfaces; it is the only backend
++    /// that serves the System One classifier models (`microsoft-decision-1`).
+     fn surfaces(&self) -> &'static [Surface] {
+-        &[Surface::OpenAI]
++        &[Surface::OpenAI, Surface::SystemOne]
++    }
++
++    /// @cc [owner:ghuntley,label:proxy] copilot-system-one-verbatim
++    /// `forward_body_verbatim` MUST be true exactly for System One endpoints (paths ending in
++    /// `/systemone`). System One answers depend on the order of the request's JSON keys, which
++    /// re-serialization does not preserve; chat and responses bodies are still rewritten.
++    fn forward_body_verbatim(&self, endpoint: &str) -> bool {
++        is_system_one(endpoint)
++    }
++
++    /// @cc [owner:ghuntley,label:pool] copilot-system-one-rejection-model-scoped
++    /// On a System One endpoint, a 401 or 403 MUST yield `Outcome::ModelQuotaExhausted` until
++    /// `now_ms + cooldown_ms` and MUST NOT yield `AuthFailed`, so an account refused the classifier
++    /// keeps serving chat. Every other status, and every status on other endpoints, MUST classify
++    /// exactly as `classify`.
++    fn classify_endpoint(
++        &self,
++        endpoint: &str,
++        status: u16,
++        body: &str,
++        headers: &HeaderMap,
++        now_ms: i64,
++    ) -> crate::models::Outcome {
++        if is_system_one(endpoint) && matches!(status, 401 | 403) {
++            return crate::models::Outcome::ModelQuotaExhausted {
++                until_ms: now_ms.saturating_add(self.cooldown_ms),
++            };
++        }
++        self.classify(status, body, headers, now_ms)
+     }
+ 
+     fn default_cooldown_ms(&self) -> i64 {
+@@ -472,6 +510,7 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::models::Outcome;
+     use serde_json::json;
+ 
+     #[test]
+@@ -558,6 +597,57 @@ mod tests {
+         assert_eq!(gpt41.context, 1_000_000);
+     }
+ 
++    #[test]
++    fn serves_system_one_alongside_openai() {
++        let backend = CopilotBackend { cooldown_ms: 1000 };
++        assert_eq!(backend.surfaces(), &[Surface::OpenAI, Surface::SystemOne]);
++        let account = crate::flows::new_account(BackendId::Copilot, "x".into());
++        assert_eq!(
++            backend.rewrite_url("/v1/systemone", &account),
++            "https://api.githubcopilot.com/v1/systemone"
++        );
++    }
++
++    #[test]
++    fn system_one_bodies_travel_verbatim() {
++        let backend = CopilotBackend { cooldown_ms: 1000 };
++        assert!(backend.forward_body_verbatim("/v1/systemone"));
++        assert!(backend.forward_body_verbatim("/systemone"));
++        assert!(!backend.forward_body_verbatim("/v1/chat/completions"));
++        assert!(!backend.forward_body_verbatim("/v1/responses"));
++    }
++
++    #[test]
++    fn system_one_credential_rejection_cools_only_the_model() {
++        let backend = CopilotBackend {
++            cooldown_ms: 60_000,
++        };
++        let headers = HeaderMap::new();
++        for endpoint in ["/v1/systemone", "/systemone"] {
++            for status in [401, 403] {
++                assert_eq!(
++                    backend.classify_endpoint(endpoint, status, "forbidden", &headers, 1_000),
++                    Outcome::ModelQuotaExhausted { until_ms: 61_000 },
++                    "{endpoint} {status}"
++                );
++            }
++        }
++        for status in [401, 403] {
++            assert_eq!(
++                backend.classify_endpoint("/v1/chat/completions", status, "x", &headers, 1_000),
++                Outcome::AuthFailed,
++                "chat credential rejections still mark the account"
++            );
++        }
++        for status in [200, 400, 429, 500] {
++            assert_eq!(
++                backend.classify_endpoint("/v1/systemone", status, "{}", &headers, 1_000),
++                backend.classify(status, "{}", &headers, 1_000),
++                "{status} classifies as on any other path"
++            );
++        }
++    }
++
+     #[test]
+     fn vision_detection_finds_image_parts() {
+         let chat = json!({"messages": [
+diff --git a/src/main.rs b/src/main.rs
+index 63a7d7e..87b7c68 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -310,6 +310,7 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
+             "/messages/count_tokens",
+             axum::routing::post(proxy::messages),
+         )
++        .route("/systemone", axum::routing::post(proxy::systemone))
+         .route_layer(axum::middleware::from_fn_with_state(
+             state.clone(),
+             proxy::require_proxy_key,
+@@ -322,14 +323,15 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
+         .route("/monitor", axum::routing::get(monitor::snapshot))
+         .with_state(state.clone());
+ 
+-    // Some clients post to `<base>/messages` rather than `<base>/v1/messages`; the alias serves
+-    // the same Anthropic surface at the root.
+-    let anthropic_alias = axum::Router::new()
++    // Some clients post to `<base>/messages` or `<base>/systemone` rather than under `<base>/v1`;
++    // the aliases serve the same surfaces at the root.
++    let root_alias = axum::Router::new()
+         .route("/messages", axum::routing::post(proxy::messages))
+         .route(
+             "/messages/count_tokens",
+             axum::routing::post(proxy::messages),
+         )
++        .route("/systemone", axum::routing::post(proxy::systemone))
+         .route_layer(axum::middleware::from_fn_with_state(
+             state.clone(),
+             proxy::require_proxy_key,
+@@ -396,7 +398,7 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
+             ui::require_ui_token,
+         ))
+         .route("/", axum::routing::get(ui::index))
+-        .merge(anthropic_alias)
++        .merge(root_alias)
+         .nest("/v1", v1)
+         .layer(axum::middleware::from_fn(
+             underclass::correlation::middleware,
+diff --git a/src/models.rs b/src/models.rs
+index 94bfb60..4f5eb48 100644
+--- a/src/models.rs
++++ b/src/models.rs
+@@ -52,6 +52,9 @@ pub enum Surface {
+     OpenAI,
+     /// Anthropic Messages API: `/v1/messages`, `/v1/messages/count_tokens`.
+     Anthropic,
++    /// System One classifier API: `/v1/systemone`, typed questions answered about a JSON `state`
++    /// (for example Copilot's `microsoft-decision-1`). JSON in, JSON out, never streamed.
++    SystemOne,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+diff --git a/src/provider.rs b/src/provider.rs
+index 528baf0..b96b202 100644
+--- a/src/provider.rs
++++ b/src/provider.rs
+@@ -55,10 +55,10 @@ pub trait Backend: Send + Sync {
+         false
+     }
+ 
+-    /// Whether the client's request body is forwarded byte for byte. Backends whose upstream
+-    /// validates the request body's contents enable this; the proxy then neither rewrites nor
+-    /// re-serializes it.
+-    fn forward_body_verbatim(&self) -> bool {
++    /// Whether the client's request body is forwarded byte for byte to the given endpoint. Backends
++    /// whose upstream validates or interprets the request body's exact bytes enable this; the proxy
++    /// then neither rewrites nor re-serializes it.
++    fn forward_body_verbatim(&self, _endpoint: &str) -> bool {
+         false
+     }
+ 
+@@ -88,6 +88,19 @@ pub trait Backend: Send + Sync {
+     fn classify(&self, status: u16, _body: &str, headers: &HeaderMap, now_ms: i64) -> Outcome {
+         crate::health::classify(status, headers, self.default_cooldown_ms(), now_ms)
+     }
++
++    /// Classifies an upstream error response for the endpoint it answered. Backends whose
++    /// endpoints differ in what a status means override this; by default it is `classify`.
++    fn classify_endpoint(
++        &self,
++        _endpoint: &str,
++        status: u16,
++        body: &str,
++        headers: &HeaderMap,
++        now_ms: i64,
++    ) -> Outcome {
++        self.classify(status, body, headers, now_ms)
++    }
+ }
+ 
+ pub type BackendMap = std::collections::HashMap<BackendId, std::sync::Arc<dyn Backend>>;
+diff --git a/src/proxy.rs b/src/proxy.rs
+index b3844a1..66aa381 100644
+--- a/src/proxy.rs
++++ b/src/proxy.rs
+@@ -221,8 +221,12 @@ pub fn extract_sticky_key(body: &Value, session_header: Option<&str>) -> Option<
+         .filter(|s| !s.is_empty())
+ }
+ 
+-fn usage_is_stream(body: &Value, content_type: &[u8]) -> bool {
+-    body.get("stream").and_then(Value::as_bool) == Some(true)
++/// @cc [owner:ghuntley,label:accounting] stream-detection
++/// A 2xx body MUST be treated as a stream when the upstream labels it `text/event-stream`, or when
++/// the request body sets `stream: true` on any surface except `SystemOne`. System One answers are
++/// always one JSON body, so a System One request's `stream` field MUST NOT make it a stream.
++fn usage_is_stream(body: &Value, content_type: &[u8], surface: Surface) -> bool {
++    (surface != Surface::SystemOne && body.get("stream").and_then(Value::as_bool) == Some(true))
+         || content_type.starts_with(b"text/event-stream")
+ }
+ 
+@@ -346,6 +350,17 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
+     run(state, req, Surface::Anthropic).await
+ }
+ 
++/// The path the System One classifier API is served at upstream. Plain `/systemone` is not found.
++const SYSTEM_ONE_UPSTREAM_PATH: &str = "/v1/systemone";
++
++/// @cc [owner:ghuntley,label:proxy] system-one-routing
++/// A System One request, on `/v1/systemone` or the root `/systemone` alias, MUST be routed only
++/// to backends that declare `Surface::SystemOne`, MUST be sent upstream to `/v1/systemone`
++/// whichever route it arrived on, and MUST NOT create or use a sticky binding.
++pub async fn systemone(State(state): State<Arc<AppState>>, req: Request) -> Response {
++    run(state, req, Surface::SystemOne).await
++}
++
+ /// @cc [owner:ghuntley,label:proxy] surface-client-admission
+ /// A request MUST be rejected with 403 before any pooled credential is used when no backend
+ /// serving the requested surface admits it as a client.
+@@ -392,6 +407,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+             .map(|value| value.as_str().to_string())
+             .unwrap_or_else(|| path.clone()),
+         Surface::OpenAI => path.clone(),
++        Surface::SystemOne => SYSTEM_ONE_UPSTREAM_PATH.to_string(),
+     };
+     let client_headers = req.headers().clone();
+     let session_header = client_headers
+@@ -446,6 +462,8 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+     let sticky = match surface {
+         Surface::Anthropic => crate::claude::sticky_key(&client_headers, &body),
+         Surface::OpenAI => extract_sticky_key(&body, session_header.as_deref()),
++        // Classifier calls are independent of each other; there is no prompt cache to keep warm.
++        Surface::SystemOne => None,
+     };
+ 
+     state
+@@ -557,6 +575,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+             &request_id,
+             &endpoint,
+             &target,
++            surface,
+             &model,
+             sticky.as_deref(),
+             &selection,
+@@ -624,13 +643,17 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+ /// the next account tried. Upstream error bodies MUST be preserved and
+ /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
+ /// was ever received). An upstream 401 or 403 MUST trigger exactly one forced token refresh and one
+-/// same-account retry per request; a second 401 or 403 (or a failed refresh) MUST classify the
+-/// account `AuthFailed` and fail over.
++/// same-account retry per request. A second 401 or 403 MUST be classified through the backend's
++/// `classify_endpoint`: it yields `AuthFailed` (the account is marked `auth_error`) unless the
++/// backend scopes the rejection to the requested model, in which case only that model MUST be
++/// cooled on the account. A failed refresh MUST classify the account `AuthFailed`. Either way the
++/// request fails over.
+ async fn attempt_account(
+     state: &Arc<AppState>,
+     request_id: &str,
+     endpoint: &str,
+     target: &str,
++    surface: Surface,
+     model: &str,
+     sticky: Option<&str>,
+     selection: &Selection,
+@@ -715,8 +738,9 @@ async fn attempt_account(
+         .unwrap()
+         .contains(&selection.backend)
+         && backend.auto_stream_usage(endpoint, &mut outbound_body);
+-    let outbound_bytes = if backend.forward_body_verbatim() {
+-        // The upstream validates the client's own body, so it travels byte for byte.
++    let outbound_bytes = if backend.forward_body_verbatim(endpoint) {
++        // The upstream validates or interprets the client's exact body, so it travels byte for
++        // byte.
+         body_bytes.to_vec()
+     } else {
+         backend.prepare_body(&mut outbound_body);
+@@ -903,7 +927,13 @@ async fn attempt_account(
+                 record.error_code.clone(),
+             ));
+         }
+-        let outcome = backend.classify(status.as_u16(), &body_text, &resp_headers, now_ms());
++        let outcome = backend.classify_endpoint(
++            endpoint,
++            status.as_u16(),
++            &body_text,
++            &resp_headers,
++            now_ms(),
++        );
+         if let Outcome::ModelQuotaExhausted { until_ms } = outcome {
+             state
+                 .pool
+@@ -986,7 +1016,7 @@ async fn attempt_account(
+             .cloned()
+             .unwrap_or(http::HeaderValue::from_static("application/json"));
+         let status_code = status;
+-        let is_stream = usage_is_stream(&outbound_body, content_type.as_bytes());
++        let is_stream = usage_is_stream(&outbound_body, content_type.as_bytes(), surface);
+         let mut stream = response.bytes_stream();
+         let mut finish = UsageFinish {
+             store: state.store.clone(),
+@@ -1319,11 +1349,31 @@ mod tests {
+     #[test]
+     fn stream_request_overrides_incorrect_json_content_type() {
+         let body = json!({"stream": true});
+-        assert!(usage_is_stream(&body, b"application/json"));
++        assert!(usage_is_stream(&body, b"application/json", Surface::OpenAI));
++        assert!(usage_is_stream(
++            &json!({}),
++            b"text/event-stream; charset=utf-8",
++            Surface::OpenAI
++        ));
++        assert!(!usage_is_stream(
++            &json!({}),
++            b"application/json",
++            Surface::OpenAI
++        ));
++    }
++
++    #[test]
++    fn system_one_request_bodies_never_force_a_stream() {
++        let body = json!({"stream": true});
++        assert!(!usage_is_stream(
++            &body,
++            b"application/json",
++            Surface::SystemOne
++        ));
+         assert!(usage_is_stream(
+             &json!({}),
+-            b"text/event-stream; charset=utf-8"
++            b"text/event-stream",
++            Surface::SystemOne
+         ));
+-        assert!(!usage_is_stream(&json!({}), b"application/json"));
+     }
+ }
+diff --git a/tests/e2e.rs b/tests/e2e.rs
+index 9acb59b..4fd872f 100644
+--- a/tests/e2e.rs
++++ b/tests/e2e.rs
+@@ -26,6 +26,8 @@ struct MockState {
+     /// Remaining 403 responses to serve per bearer token, modelling a redemption-triggered
+     /// credential rejection that a token refresh clears.
+     forbidden: std::collections::HashMap<String, u32>,
++    /// System One requests as received: (path, bearer, raw body).
++    systemone: VecDeque<(String, String, String)>,
+ }
+ 
+ async fn mock_responses(
+@@ -78,6 +80,37 @@ async fn mock_responses(
+             .into_response();
+     }
+ 
++    // The System One classifier API, answered the way Copilot's `/v1/systemone` does. `so-deny-`
++    // credentials are refused on this path only, like an account without access to the model.
++    if uri.path().ends_with("/systemone") {
++        state.lock().unwrap().systemone.push_back((
++            uri.path().to_string(),
++            bearer.clone(),
++            body.clone(),
++        ));
++        if bearer.starts_with("so-deny-") {
++            return (
++                axum::http::StatusCode::FORBIDDEN,
++                [(
++                    axum::http::header::CONTENT_TYPE,
++                    "text/plain; charset=utf-8".to_string(),
++                )],
++                "forbidden".to_string(),
++            )
++                .into_response();
++        }
++        return (
++            axum::http::StatusCode::OK,
++            [(
++                axum::http::header::CONTENT_TYPE,
++                "application/json".to_string(),
++            )],
++            r#"{"model":"microsoft-decision-1.1","answers":{"approved":{"type":"noul","noul":0.99}},"usage":{"input_tokens":50,"output_tokens":1}}"#
++                .to_string(),
++        )
++            .into_response();
++    }
++
+     // A model-scoped refusal applies to one model only, the way Anthropic's weekly
+     // other-models window does.
+     let requested_model = serde_json::from_str::<serde_json::Value>(&body)
+@@ -441,13 +474,17 @@ async fn spawn_app(
+             "/messages/count_tokens",
+             axum::routing::post(underclass::proxy::messages),
+         )
++        .route(
++            "/systemone",
++            axum::routing::post(underclass::proxy::systemone),
++        )
+         .route_layer(axum::middleware::from_fn_with_state(
+             state.clone(),
+             underclass::proxy::require_proxy_key,
+         ))
+         .with_state(state.clone());
+ 
+-    let anthropic_alias = axum::Router::new()
++    let root_alias = axum::Router::new()
+         .route(
+             "/messages",
+             axum::routing::post(underclass::proxy::messages),
+@@ -456,6 +493,10 @@ async fn spawn_app(
+             "/messages/count_tokens",
+             axum::routing::post(underclass::proxy::messages),
+         )
++        .route(
++            "/systemone",
++            axum::routing::post(underclass::proxy::systemone),
++        )
+         .route_layer(axum::middleware::from_fn_with_state(
+             state.clone(),
+             underclass::proxy::require_proxy_key,
+@@ -493,7 +534,7 @@ async fn spawn_app(
+         ));
+     let app = axum::Router::new()
+         .nest("/v1", v1)
+-        .merge(anthropic_alias)
++        .merge(root_alias)
+         .merge(admin)
+         .layer(axum::middleware::from_fn(
+             underclass::correlation::middleware,
+@@ -1520,3 +1561,140 @@ async fn e2e_anthropic_messages_alias_serves_the_same_surface() {
+         .any(|token| token == "claude-alias-token");
+     assert!(served, "the alias reached the upstream");
+ }
++
++async fn post_systemone(base: &str, route: &str, body: &str) -> reqwest::Response {
++    reqwest::Client::new()
++        .post(format!("{base}{route}"))
++        .header("Authorization", "Bearer test-key")
++        .header("content-type", "application/json")
++        .body(body.to_string())
++        .send()
++        .await
++        .unwrap()
++}
++
++fn systemone_hits(mock: &Mutex<MockState>, bearer: &str) -> Vec<(String, String)> {
++    mock.lock()
++        .unwrap()
++        .systemone
++        .iter()
++        .filter(|(_, token, _)| token == bearer)
++        .map(|(path, _, body)| (path.clone(), body.clone()))
++        .collect()
++}
++
++/// A System One classifier request reaches a Copilot account at `/v1/systemone` from both the
++/// `/v1` route and the root alias, with the client's body byte for byte and the pooled credential,
++/// and each call's token usage is recorded.
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_systemone_reaches_copilot_verbatim() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    store.upsert_account(&codex_account("codex-so", "tok-so-codex"));
++    store.upsert_account(&copilot_account("copilot-so", "so-copilot-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++
++    // State keys deliberately out of alphabetical order: re-serializing the body would reorder
++    // them, and System One answers depend on the order.
++    let raw = r#"{"model":"microsoft-decision-1","state":{"message":"The change works, thanks.","author":"maintainer"},"questions":{"approved":{"type":"noul","instructions":"Does the user approve?","criteria":{"true":"Approval","false":"No approval"}}}}"#;
++    for route in ["/v1/systemone", "/systemone"] {
++        let response = post_systemone(&base, route, raw).await;
++        assert_eq!(response.status(), 200, "{route}");
++        let body: serde_json::Value = response.json().await.unwrap();
++        assert_eq!(body["answers"]["approved"]["type"], "noul", "{route}");
++    }
++    let hits = systemone_hits(mock, "so-copilot-1");
++    assert_eq!(
++        hits.len(),
++        2,
++        "both routes reach the Copilot account: {hits:?}"
++    );
++    for (path, body) in &hits {
++        assert_eq!(
++            path, "/v1/systemone",
++            "Copilot serves System One at /v1/systemone"
++        );
++        assert_eq!(body, raw, "the request body travels upstream byte for byte");
++    }
++    assert!(
++        systemone_hits(mock, "tok-so-codex").is_empty(),
++        "a Codex account never serves System One"
++    );
++
++    // A client that asks for a stream still gets one JSON body, and its usage is still counted.
++    let streamed = raw.replacen('{', r#"{"stream":true,"#, 1);
++    let response = post_systemone(&base, "/v1/systemone", &streamed).await;
++    assert_eq!(response.status(), 200);
++    let body: serde_json::Value = response.json().await.unwrap();
++    assert_eq!(body["usage"]["input_tokens"], 50);
++
++    let rows = wait_for_rows(&store, 3).await;
++    assert_eq!(rows.len(), 3, "one usage row per call: {rows:?}");
++    for row in &rows {
++        assert_eq!(row.backend, "copilot");
++        assert_eq!(row.account_id, "copilot-so");
++        assert_eq!(row.model, "microsoft-decision-1");
++        assert_eq!(row.status, 200);
++        assert_eq!(row.input_tokens, Some(50), "{row:?}");
++        assert_eq!(row.output_tokens, Some(1), "{row:?}");
++        assert_eq!(row.stream_outcome.as_deref(), Some("completed"), "{row:?}");
++    }
++
++    // The proxy key gates both routes.
++    for route in ["/v1/systemone", "/systemone"] {
++        let anonymous = reqwest::Client::new()
++            .post(format!("{base}{route}"))
++            .header("content-type", "application/json")
++            .body(raw)
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(anonymous.status(), 401, "{route}");
++    }
++}
++
++/// A System One refusal cools only the classifier model on the account. It must not mark the
++/// account `auth_error`: the account stays healthy and keeps serving chat.
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_systemone_refusal_keeps_account_serving_chat() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    store.set_catalog(BackendId::Copilot, &[model("gpt-so-chat")]);
++    // The Codex account gives the request a second attempt, so the only System One account sees
++    // the refusal twice in one request: before and after its token refresh.
++    store.upsert_account(&codex_account("codex-deny", "tok-so-deny-codex"));
++    store.upsert_account(&copilot_account("copilot-deny", "so-deny-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++
++    let raw = r#"{"model":"microsoft-decision-1","state":{"message":"ok"},"questions":{"approved":{"type":"noul","instructions":"Approved?","criteria":{"true":"yes","false":"no"}}}}"#;
++    let response = post_systemone(&base, "/v1/systemone", raw).await;
++    assert_eq!(
++        response.status(),
++        429,
++        "the refused model is cooling on every System One account"
++    );
++    assert_eq!(
++        systemone_hits(mock, "so-deny-1").len(),
++        2,
++        "one retry after the token refresh, then the model cools"
++    );
++    assert_eq!(
++        store.get_account("copilot-deny").unwrap().status,
++        AccountStatus::Healthy,
++        "a System One refusal must not mark the account auth_error"
++    );
++
++    let chat = reqwest::Client::new()
++        .post(format!("{base}/v1/chat/completions"))
++        .header("Authorization", "Bearer test-key")
++        .json(&serde_json::json!({
++            "model": "gpt-so-chat",
++            "messages": [{"role": "user", "content": "hi"}]
++        }))
++        .send()
++        .await
++        .unwrap();
++    assert_eq!(chat.status(), 200, "the account still serves chat");
++    let body: serde_json::Value = chat.json().await.unwrap();
++    assert_eq!(body["account"], "so-deny-1");
++}
+diff --git a/tests/properties.rs b/tests/properties.rs
+index b79c833..d174679 100644
+--- a/tests/properties.rs
++++ b/tests/properties.rs
+@@ -1,8 +1,12 @@
+ use hegel::TestCase;
+ use hegel::generators as gs;
+ use std::collections::HashMap;
++use underclass::claude::ClaudeBackend;
++use underclass::codex::CodexBackend;
++use underclass::copilot::CopilotBackend;
+ use underclass::models::{Account, AccountStatus, BackendId, Outcome, Surface};
+ use underclass::pool::{PoolCore, SelectError};
++use underclass::provider::Backend;
+ use underclass::resets::{
+     Candidate, RateLimit, Window, blocked_cooling_deadline, choose_candidate, natural_recovery_ms,
+ };
+@@ -1046,32 +1050,69 @@ fn test_daily_rollup_matches_raw_day(tc: TestCase) {
+     }
+ }
+ 
+-/// Selection never crosses protocols: an OpenAI-shaped request never lands on a backend that
+-/// only speaks the Anthropic surface, and the other way round.
++/// Selection never crosses protocols. Whatever accounts the pool holds and whatever model is asked
++/// for, a selected account's backend declares the requested surface, using the surfaces the real
++/// backends declare. A System One request lands only on Copilot, the one backend that declares that
++/// surface, and is served whenever the pool holds a healthy Copilot account.
+ #[hegel::test]
+ fn test_surface_partition_never_crosses_protocols(tc: TestCase) {
+-    let account_count: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
++    let surfaces = HashMap::from([
++        (
++            BackendId::Codex,
++            CodexBackend { cooldown_ms: 1 }.surfaces().to_vec(),
++        ),
++        (
++            BackendId::Copilot,
++            CopilotBackend { cooldown_ms: 1 }.surfaces().to_vec(),
++        ),
++        (
++            BackendId::Claude,
++            ClaudeBackend { cooldown_ms: 1 }.surfaces().to_vec(),
++        ),
++    ]);
++    let counts: Vec<usize> = tc.draw(
++        gs::vecs(gs::integers::<usize>().min_value(0).max_value(3))
++            .min_size(3)
++            .max_size(3),
++    );
+     let now: i64 = tc.draw(gs::integers::<i64>().min_value(0).max_value(1_000_000));
++    let surface: Surface = tc.draw(gs::sampled_from(vec![
++        Surface::OpenAI,
++        Surface::Anthropic,
++        Surface::SystemOne,
++    ]));
++    let model: &str = tc.draw(gs::sampled_from(vec![
++        "gpt-5.5",
++        "claude-opus-5-5",
++        "microsoft-decision-1",
++    ]));
+     let store = Store::in_memory().unwrap();
+-    let mut core = PoolCore::new(&store, openai_surfaces());
++    let mut core = PoolCore::new(&store, surfaces.clone());
+     core.set_catalog(BackendId::Codex, vec!["gpt-5.5".into()]);
++    core.set_catalog(BackendId::Copilot, vec!["gpt-5.5".into()]);
+     core.set_catalog(BackendId::Claude, vec!["claude-opus-5-5".into()]);
+-    for i in 0..account_count.max(1) {
+-        core.insert_account(account(&format!("codex-{i}"), BackendId::Codex));
+-        core.insert_account(account(&format!("claude-{i}"), BackendId::Claude));
++    for (backend, count) in BackendId::all().into_iter().zip(&counts) {
++        for i in 0..*count {
++            core.insert_account(account(&format!("{}-{i}", backend.as_str()), backend));
++        }
+     }
+-    if let Ok(selection) = core.select(now, None, "gpt-5.5", Surface::OpenAI) {
+-        assert_ne!(
+-            selection.backend,
+-            BackendId::Claude,
+-            "an OpenAI-shaped request must not select a Claude account"
++    let selection = core.select(now, None, model, surface);
++    if let Ok(selection) = &selection {
++        assert!(
++            surfaces[&selection.backend].contains(&surface),
++            "{surface:?} request selected a {:?} account",
++            selection.backend
+         );
+     }
+-    if let Ok(selection) = core.select(now, None, "claude-opus-5-5", Surface::Anthropic) {
++    if surface == Surface::SystemOne {
++        let copilot = counts[BackendId::all()
++            .iter()
++            .position(|b| *b == BackendId::Copilot)
++            .unwrap()];
+         assert_eq!(
+-            selection.backend,
+-            BackendId::Claude,
+-            "an Anthropic-shaped request must not select an OpenAI account"
++            selection.as_ref().map(|s| s.backend).ok(),
++            (copilot > 0).then_some(BackendId::Copilot),
++            "System One is served by Copilot exactly when the pool holds a Copilot account"
+         );
+     }
+ }

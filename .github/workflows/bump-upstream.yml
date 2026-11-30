@@ -1,0 +1,111 @@
+# Daily: if ghuntley/underclass main moved, open a PR that re-pins it.
+#
+# The PR touches only flake.lock and nix/publish.json. If upstream moved code a patch touches, the
+# patched build fails at its patch step and the PR says so; a human then runs
+# scripts/refresh-patches.sh. Nothing is published until the PR merges and ci.yml is green on main.
+#
+# PRs opened with the default GITHUB_TOKEN don't trigger other workflows. Set secrets.BOT_TOKEN (a
+# fine-grained token with contents and pull-requests write) so ci.yml, including the VM test, runs
+# on the PR.
+name: bump-upstream
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "Upstream commit (default: latest main)"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: bump-upstream
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.BOT_TOKEN || github.token }}
+
+      # Cheap pre-check with the runner's own git and jq: on the usual quiet day the job ends here
+      # in seconds, without installing Nix.
+      - id: precheck
+        env:
+          REV: ${{ inputs.rev }}
+        run: |
+          current=$(jq -r .nodes.underclass.locked.rev flake.lock)
+          latest=$(git ls-remote https://github.com/ghuntley/underclass refs/heads/main | cut -f1)
+          echo "pinned=${current:0:7} upstream=${latest:0:7} requested=${REV:-none}"
+          if [ -z "$REV" ] && [ "$current" = "$latest" ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ghuntley/underclass@${current:0:7} is current; nothing to do"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
+        if: steps.precheck.outputs.needed == 'true'
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            accept-flake-config = true
+
+      - id: bump
+        if: steps.precheck.outputs.needed == 'true'
+        env:
+          REV: ${{ inputs.rev }}
+        run: scripts/bump-upstream.sh "$REV"
+
+      - id: pr-exists
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          BRANCH: bump/underclass-${{ steps.bump.outputs.to }}
+        run: |
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$BRANCH already exists; not opening another PR"
+          fi
+
+      # Fast check only (no VM): the patches still apply, and the probe and its negative control pass.
+      - id: check
+        if: steps.bump.outputs.changed == 'true' && steps.pr-exists.outputs.exists != 'true'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          nix build -L .#checks.x86_64-linux.system-one 2>&1 | tee check.log
+
+      - name: Open PR
+        if: steps.bump.outputs.changed == 'true' && steps.pr-exists.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN || github.token }}
+          BRANCH: ${{ steps.pr-exists.outputs.branch }}
+          FROM: ${{ steps.bump.outputs.from }}
+          TO: ${{ steps.bump.outputs.to }}
+          OUTCOME: ${{ steps.check.outcome }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add flake.lock nix/publish.json
+          git commit -m "Bump ghuntley/underclass $FROM -> $TO"
+          git push -u origin "$BRANCH"
+
+          if [ "$OUTCOME" = success ]; then
+            title="Bump ghuntley/underclass $FROM -> $TO"
+            status="The patches apply, and the System One probe passes on the patched build and fails on stock upstream."
+          else
+            title="Bump ghuntley/underclass $FROM -> $TO (patches need attention)"
+            # shellcheck disable=SC2016 # literal backticks are Markdown
+            status=$(printf 'The build or probe **failed**. Most likely upstream moved code a patch touches: run `scripts/refresh-patches.sh`, resolve the conflict in `.patch-work/underclass`, then `scripts/refresh-patches.sh --export`.\n\n<details><summary>last 80 lines</summary>\n\n```\n%s\n```\n</details>' "$(tail -80 check.log)")
+          fi
+          printf '%s\n\n%s\n\nUpstream: https://github.com/ghuntley/underclass/compare/%s...%s\n' \
+            "Automated re-pin of upstream underclass." "$status" "$FROM" "$TO" > body.md
+          gh pr create --base "${{ github.event.repository.default_branch }}" --head "$BRANCH" --title "$title" --body-file body.md
