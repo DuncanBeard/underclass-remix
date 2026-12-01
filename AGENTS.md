@@ -41,3 +41,18 @@ new assertion.
 `nix/docker.nix` is an unchanged copy of upstream's `lib.mkDockerImage`. Keep it identical to
 upstream, and delete it once the pinned upstream exports `lib.mkDockerImage` (flake.nix then uses
 upstream's).
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues on DuncanBeard/underclass-remix; run `gh` through WSL. See
+`docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
