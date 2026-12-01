@@ -27,7 +27,7 @@ Next:
    unauthenticated pulls, and unmetered Actions. Review `docs/system-one.md` before making the
    repository public: it records probes of Copilot endpoints made from an enterprise seat.
 2. Run `gh variable set PUBLISH_IMAGE -b true`, then `gh workflow run ci.yml`.
-3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.1` and `:latest` exist, and that
+3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.2` and `:latest` exist, and that
    the package is linked to this repository. If it is not linked, link it in the package settings.
 4. Re-run the workflow. The push step must report "already published with this image".
 

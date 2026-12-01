@@ -1,5 +1,5 @@
 {
-  description = "underclass remixed: ghuntley/underclass plus local patches (Copilot System One) as a package, NixOS module, and OCI image";
+  description = "underclass remixed: ghuntley/underclass plus local patches (Copilot System One, auto mode) as a package, NixOS module, and OCI image";
 
   inputs = {
     underclass.url = "github:ghuntley/underclass";
