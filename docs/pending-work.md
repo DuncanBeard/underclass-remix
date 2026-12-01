@@ -15,6 +15,7 @@ AGENTS.md).
 - From Git Bash, call WSL as `wsl -d Ubuntu -e bash -lc '...'` with `MSYS_NO_PATHCONV=1`. On the
   development machine only the `Ubuntu` distro has Nix; the default distro, `Ubuntu-24.04`, has
   none. Plain `wsl -- ...` expands `$variables` in the outer shell, and Git Bash rewrites `/paths`.
+- `pi -p` run through `wsl -e` waits on stdin until EOF; redirect `</dev/null`.
 
 ## 2. Bump PRs run CI
 

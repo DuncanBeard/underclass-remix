@@ -31,6 +31,9 @@ patches differ from that export.
   negative control, the image checks, and upstream's NixOS VM test (needs KVM).
 - In `.patch-work/underclass`: `nix develop --no-pure-eval -c bash -c 'cargo fmt --check && cargo test --locked'`.
 - `bash tests/container-smoke.sh <image:tag>` after `docker load < $(nix build --print-out-paths .#dockerImage)`.
+- `bash tests/pi-smoke.sh` after a patch adds or changes a model or its routing. It needs a running
+  server with live accounts and pi in WSL. pi's client is the DuncanBeard/pi-underclass extension,
+  which picks each model's wire API.
 
 The System One probe's `--stock` mode requires each patch check to fail on `underclass-unpatched`
 and each guard to pass. For container smoke tests, verify by hand that stock upstream fails each
