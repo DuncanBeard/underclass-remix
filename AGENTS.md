@@ -8,8 +8,8 @@ OCI image. It holds no upstream source: upstream is the `underclass` flake input
 here as a patch and stays here. Plans never include a fork, an upstream pull request, or an upstream
 issue.
 
-**Pending work** (unfinished tasks, their state, and when each is done): `docs/pending-work.md`.
-Read it before starting a task here.
+**Open work** lives in GitHub Issues (see "Issue tracker" below). List the open issues before
+starting a task here.
 
 ## Changing underclass
 
@@ -34,6 +34,18 @@ patches differ from that export.
 - `bash tests/pi-smoke.sh` after a patch adds or changes a model or its routing. It needs a running
   server with live accounts and pi in WSL. pi's client is the DuncanBeard/pi-underclass extension,
   which picks each model's wire API.
+
+Where to run them:
+
+- Nix builds need Linux. On Windows, use WSL. A clone on the Windows drive (`/mnt/<drive>/...`)
+  builds, because `.gitattributes` keeps LF line endings; a clone inside the WSL filesystem builds
+  faster.
+- On the development machine the Nix daemon does not advertise `kvm`, so
+  `checks.<system>.underclass-vm` runs only in CI. The other checks run locally.
+- From Git Bash, call WSL as `MSYS_NO_PATHCONV=1 wsl -d Ubuntu -e bash -lc '...'`. Only the `Ubuntu`
+  distro has Nix; the default, `Ubuntu-24.04`, has none. Plain `wsl -- ...` expands `$variables` in
+  the outer shell, and Git Bash rewrites `/paths`.
+- `pi -p` run through `wsl -e` waits on stdin until EOF; redirect `</dev/null`.
 
 The System One probe's `--stock` mode requires each patch check to fail on `underclass-unpatched`
 and each guard to pass. For container smoke tests, verify by hand that stock upstream fails each

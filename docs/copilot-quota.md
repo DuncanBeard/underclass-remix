@@ -272,8 +272,7 @@ Done when: the properties pass, the CLI renders a seeded store (unit test on the
    - It asserts the observation in `/admin/api/monitor`, deduplicated rows in `quota_snapshots`,
      cooling at `totRem=0&ovPerm=false`, and `underclass stats quota --json`.
    - The probe reports every assertion, not just the first failure, and the negative control
-     requires each assertion to fail on stock. This is the gap `docs/pending-work.md` item 7 records
-     for the System One probe.
+     requires each assertion to fail on stock, as the System One probe's does.
 3. Add a row for 0003 to the README's "What the patches add" table.
 
 Done when: `nix flake check` passes locally (except the VM test, which needs KVM), CI is green, and
@@ -304,5 +303,5 @@ still goes through `logging.rs`.
 ## Done when
 
 `0003-copilot-quota-snapshots.patch` is on `main` with CI green, its probe and negative control
-pass, and the image built from it shows Copilot quota in `utop`. When that is true, delete item 8
-in `docs/pending-work.md`, and keep this file as the design record.
+pass, and the image built from it shows Copilot quota in `utop`. The last part is tracked in
+#11. Close that issue when it holds, and keep this file as the design record.
