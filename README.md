@@ -21,7 +21,8 @@ truth, and the package, NixOS module, tests, and container image all evaluate it
 - The request body is forwarded byte for byte, because the classifier's answers depend on the
   order of its JSON keys.
 - If Copilot refuses an account the classifier, only that model is cooled on the account; the
-  account keeps serving chat.
+  account keeps serving chat. A token Copilot rejects outright (`unauthorized: token
+  authentication failed`) still marks the account `auth_error`.
 - Calls are accounted like any other: tokens, outcome, error code.
 - A System One or `/v1/messages` request never redeems a banked Codex reset, because Codex cannot
   serve it. Upstream redeems one for any request while every Codex account is cooling.

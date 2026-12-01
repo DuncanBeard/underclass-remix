@@ -111,14 +111,9 @@ These are recorded in the upstream branch's ADR. Act on them when the evidence a
 
 - **Refusal shape.** Nobody has seen how Copilot refuses an account that may not use the model
   (Copilot Free, or an org policy that disables preview models). The patch cools the model on any
-  System One 401/403. When a real refusal is observed, add its body to
+  System One 401/403 except Copilot's token rejection (`unauthorized: token authentication
+  failed`), which marks the account `auth_error`. When a real refusal is observed, add its body to
   `docs/system-one.md`, and narrow the classification if needed.
-  - The one 401 body seen so far is not an entitlement refusal: Phase 0 got 401
-    `unauthorized: token authentication failed` from `GET /models` for a token Copilot does not
-    accept at all. Under the patch, that response on `/v1/systemone` only cools the classifier
-    model, so a revoked account stays healthy until a chat request hits it and marks it
-    `auth_error`. Consider classifying that body as `AuthFailed` on every endpoint and
-    model-scoping only the rest. Record the body in `docs/system-one.md` either way.
 - **429s.** A 429 on `/v1/systemone` cools the whole account, as on chat. Whether Copilot's
   classifier rate limit is shared with chat is unknown.
 - **Another surface.** Copilot also lists `gpt-6-luna-decisions` on `/v1/decisions`, the OpenAI
@@ -164,3 +159,22 @@ device flow.
 Next: read `docs/copilot-quota.md` and start at its step 1.
 
 Done when: the spec's own "Done when" holds. Then delete this item.
+
+## 9. A lone account gets no retry after its token refresh (upstream)
+
+State: found on 2026-12-01 while reviewing the System One fixes. In upstream's `proxy::run`, the
+same-account retry after a forced token refresh spends one of the request's
+`max_attempts = total_accounts` attempts. In a pool with one account, a 401 or 403 triggers the
+refresh and the request ends there. The retry never happens, and the second 401 or 403 is never
+classified, so a revoked token never marks the account `auth_error`. That breaks the "one
+same-account retry per request" clause of `failover-bounded-by-accounts` on every surface. It also
+means the System One token-rejection fix needs a second account in the pool to take effect.
+Evidence: `e2e_systemone_revoked_token_marks_account_auth_error` with its unused Codex account
+removed sees one upstream hit, not two.
+
+Next: the code is upstream's, not patch 0001's. Report it to ghuntley/underclass with that test as
+the repro, or carry a fix as its own patch: do not count the post-refresh retry against the attempt
+budget, and add a one-account test. Then drop the unused Codex account from the e2e test.
+
+Done when: a one-account pool retries once after a token refresh, on the pinned upstream or in a
+patch.

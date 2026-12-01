@@ -122,7 +122,13 @@ Error bodies come back as `text/plain`, even when they are JSON.
 | `bool` instead of `noul` | 400 | `{"error":{"message":"The model provider rejected the request.","code":"upstream_request_rejected"}}` |
 | `model` omitted, or empty `questions` | 400 | `Bad Request` |
 | no `Authorization` | 400 | `bad request: missing required Authorization header` |
+| malformed bearer (not a Copilot token shape) | 400 | `bad request: Authorization header is badly formatted` |
+| token Copilot does not accept, for example a GitHub `ghu_` token as a direct bearer | 401 | `unauthorized: token authentication failed` |
 | token from another integration | 403 | `token not authorized for this integration` |
+
+The 400 and 401 rows above were observed on 2026-12-01. The 400 body is the same on `/v1/systemone`,
+`/chat/completions`, and `/responses`. The 401 body is the same on `/v1/systemone` and
+`/chat/completions`, so it says the token is bad everywhere, not that it may not use the classifier.
 
 Not observed: the refusal an account without access to the model gets (for example Copilot Free, or
 an org policy that disables preview models).
@@ -160,7 +166,9 @@ an org policy that disables preview models).
    counts.
 5. Token accounting works unchanged through the Responses usage field names.
 6. A refusal on this surface must not take the account out of chat rotation, because the shape of a
-   not-entitled refusal is unknown.
+   not-entitled refusal is unknown. The exception is `unauthorized: token authentication failed`,
+   which Copilot returns for a bad token on chat and System One alike. That body marks the account
+   `auth_error` on System One as it does on chat.
 
 ## Live verification (2026-11-30, commit 8c6bea4)
 

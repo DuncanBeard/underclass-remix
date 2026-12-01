@@ -18,21 +18,24 @@ classify_endpoint lets a backend classify an error by the endpoint that
 returned it. Copilot maps a System One 401/403 to a model-scoped cooldown, so
 an account refused the classifier stays healthy and keeps serving chat; the
 failover-bounded-by-accounts contract now routes a second 401/403 through it.
+The exception is Copilot's rejection of the token itself ("unauthorized: token
+authentication failed", the same on every endpoint), which still marks the
+account auth_error.
 
 maybe_reset takes the request surface and redeems a banked Codex reset only
 for a surface Codex serves, so a System One or Anthropic request never spends
 a Codex credit that cannot serve it.
 ---
  src/claude.rs       |   4 +-
- src/copilot.rs      |  92 +++++++++++++++++++++-
- src/main.rs         |  10 ++-
+ src/copilot.rs      | 110 +++++++++++++++++++++-
+ src/main.rs         |  10 +-
  src/models.rs       |   3 +
  src/provider.rs     |  21 ++++-
- src/proxy.rs        |  96 +++++++++++++++++++----
- src/resets.rs       |  76 ++++++++++++------
- tests/e2e.rs        | 182 +++++++++++++++++++++++++++++++++++++++++++-
- tests/properties.rs |  73 ++++++++++++++----
- 9 files changed, 489 insertions(+), 68 deletions(-)
+ src/proxy.rs        |  96 +++++++++++++++++---
+ src/resets.rs       |  76 +++++++++++-----
+ tests/e2e.rs        | 216 +++++++++++++++++++++++++++++++++++++++++++-
+ tests/properties.rs |  73 +++++++++++----
+ 9 files changed, 541 insertions(+), 68 deletions(-)
 
 diff --git a/src/claude.rs b/src/claude.rs
 index c755492..fe8644b 100644
@@ -50,10 +53,10 @@ index c755492..fe8644b 100644
      }
  
 diff --git a/src/copilot.rs b/src/copilot.rs
-index 67cc163..8adefdf 100644
+index 67cc163..3f3da28 100644
 --- a/src/copilot.rs
 +++ b/src/copilot.rs
-@@ -353,6 +353,12 @@ pub struct CopilotBackend {
+@@ -353,6 +353,18 @@ pub struct CopilotBackend {
      pub cooldown_ms: i64,
  }
  
@@ -63,10 +66,16 @@ index 67cc163..8adefdf 100644
 +    endpoint.ends_with("/systemone")
 +}
 +
++/// Whether an error body is Copilot's rejection of the bearer token itself. Copilot answers a token
++/// it does not accept with `401 unauthorized: token authentication failed` on every endpoint.
++fn is_token_auth_failure(body: &str) -> bool {
++    body.contains("token authentication failed")
++}
++
  impl CopilotBackend {
      fn base_for(&self, account: &Account) -> String {
          api_base(account)
-@@ -393,8 +399,40 @@ impl Backend for CopilotBackend {
+@@ -393,8 +405,41 @@ impl Backend for CopilotBackend {
          BackendId::Copilot
      }
  
@@ -87,10 +96,11 @@ index 67cc163..8adefdf 100644
 +    }
 +
 +    /// @cc [owner:ghuntley,label:pool] copilot-system-one-rejection-model-scoped
-+    /// On a System One endpoint, a 401 or 403 MUST yield `Outcome::ModelQuotaExhausted` until
-+    /// `now_ms + cooldown_ms` and MUST NOT yield `AuthFailed`, so an account refused the classifier
-+    /// keeps serving chat. Every other status, and every status on other endpoints, MUST classify
-+    /// exactly as `classify`.
++    /// On a System One endpoint, a 401 or 403 without `token authentication failed` in the body
++    /// MUST yield `Outcome::ModelQuotaExhausted` until `now_ms.saturating_add(cooldown_ms)`, so an
++    /// account refused the classifier keeps serving chat. All other responses MUST classify
++    /// exactly as `classify`, including a System One 401 or 403 with that text in the body, which
++    /// yields `AuthFailed` because Copilot rejected the token on every endpoint.
 +    fn classify_endpoint(
 +        &self,
 +        endpoint: &str,
@@ -99,7 +109,7 @@ index 67cc163..8adefdf 100644
 +        headers: &HeaderMap,
 +        now_ms: i64,
 +    ) -> crate::models::Outcome {
-+        if is_system_one(endpoint) && matches!(status, 401 | 403) {
++        if is_system_one(endpoint) && matches!(status, 401 | 403) && !is_token_auth_failure(body) {
 +            return crate::models::Outcome::ModelQuotaExhausted {
 +                until_ms: now_ms.saturating_add(self.cooldown_ms),
 +            };
@@ -108,7 +118,7 @@ index 67cc163..8adefdf 100644
      }
  
      fn default_cooldown_ms(&self) -> i64 {
-@@ -472,6 +510,7 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
+@@ -472,6 +517,7 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -116,7 +126,7 @@ index 67cc163..8adefdf 100644
      use serde_json::json;
  
      #[test]
-@@ -558,6 +597,57 @@ mod tests {
+@@ -558,6 +604,68 @@ mod tests {
          assert_eq!(gpt41.context, 1_000_000);
      }
  
@@ -141,13 +151,24 @@ index 67cc163..8adefdf 100644
 +    }
 +
 +    #[test]
-+    fn system_one_credential_rejection_cools_only_the_model() {
++    fn system_one_distinguishes_invalid_tokens_from_model_refusals() {
 +        let backend = CopilotBackend {
 +            cooldown_ms: 60_000,
 +        };
 +        let headers = HeaderMap::new();
 +        for endpoint in ["/v1/systemone", "/systemone"] {
 +            for status in [401, 403] {
++                assert_eq!(
++                    backend.classify_endpoint(
++                        endpoint,
++                        status,
++                        "unauthorized: token authentication failed\n",
++                        &headers,
++                        1_000,
++                    ),
++                    Outcome::AuthFailed,
++                    "{endpoint} {status}"
++                );
 +                assert_eq!(
 +                    backend.classify_endpoint(endpoint, status, "forbidden", &headers, 1_000),
 +                    Outcome::ModelQuotaExhausted { until_ms: 61_000 },
@@ -621,10 +642,19 @@ index 28a78a0..bb89487 100644
          );
          assert_eq!(mock.consumes.load(Ordering::SeqCst), 3);
 diff --git a/tests/e2e.rs b/tests/e2e.rs
-index 9acb59b..4fd872f 100644
+index 9acb59b..405f4a3 100644
 --- a/tests/e2e.rs
 +++ b/tests/e2e.rs
-@@ -26,6 +26,8 @@ struct MockState {
+@@ -16,6 +16,8 @@ use underclass::proxy::AppState;
+ use underclass::store::Store;
+ use underclass::tokens::TokenManager;
+ 
++const COPILOT_TOKEN_AUTH_FAILURE: &str = "unauthorized: token authentication failed\n";
++
+ #[derive(Default)]
+ struct MockState {
+     failing: BTreeSet<String>,
+@@ -26,6 +28,8 @@ struct MockState {
      /// Remaining 403 responses to serve per bearer token, modelling a redemption-triggered
      /// credential rejection that a token refresh clears.
      forbidden: std::collections::HashMap<String, u32>,
@@ -633,7 +663,7 @@ index 9acb59b..4fd872f 100644
  }
  
  async fn mock_responses(
-@@ -78,6 +80,37 @@ async fn mock_responses(
+@@ -78,6 +82,44 @@ async fn mock_responses(
              .into_response();
      }
  
@@ -645,6 +675,13 @@ index 9acb59b..4fd872f 100644
 +            bearer.clone(),
 +            body.clone(),
 +        ));
++        if bearer.starts_with("so-revoked-") {
++            return (
++                axum::http::StatusCode::UNAUTHORIZED,
++                COPILOT_TOKEN_AUTH_FAILURE,
++            )
++                .into_response();
++        }
 +        if bearer.starts_with("so-deny-") {
 +            return (
 +                axum::http::StatusCode::FORBIDDEN,
@@ -671,7 +708,7 @@ index 9acb59b..4fd872f 100644
      // A model-scoped refusal applies to one model only, the way Anthropic's weekly
      // other-models window does.
      let requested_model = serde_json::from_str::<serde_json::Value>(&body)
-@@ -441,13 +474,17 @@ async fn spawn_app(
+@@ -441,13 +483,17 @@ async fn spawn_app(
              "/messages/count_tokens",
              axum::routing::post(underclass::proxy::messages),
          )
@@ -690,7 +727,7 @@ index 9acb59b..4fd872f 100644
          .route(
              "/messages",
              axum::routing::post(underclass::proxy::messages),
-@@ -456,6 +493,10 @@ async fn spawn_app(
+@@ -456,6 +502,10 @@ async fn spawn_app(
              "/messages/count_tokens",
              axum::routing::post(underclass::proxy::messages),
          )
@@ -701,7 +738,7 @@ index 9acb59b..4fd872f 100644
          .route_layer(axum::middleware::from_fn_with_state(
              state.clone(),
              underclass::proxy::require_proxy_key,
-@@ -493,7 +534,7 @@ async fn spawn_app(
+@@ -493,7 +543,7 @@ async fn spawn_app(
          ));
      let app = axum::Router::new()
          .nest("/v1", v1)
@@ -710,7 +747,7 @@ index 9acb59b..4fd872f 100644
          .merge(admin)
          .layer(axum::middleware::from_fn(
              underclass::correlation::middleware,
-@@ -1520,3 +1561,140 @@ async fn e2e_anthropic_messages_alias_serves_the_same_surface() {
+@@ -1520,3 +1570,165 @@ async fn e2e_anthropic_messages_alias_serves_the_same_surface() {
          .any(|token| token == "claude-alias-token");
      assert!(served, "the alias reached the upstream");
  }
@@ -804,6 +841,31 @@ index 9acb59b..4fd872f 100644
 +            .unwrap();
 +        assert_eq!(anonymous.status(), 401, "{route}");
 +    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_systemone_revoked_token_marks_account_auth_error() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    // The post-refresh retry spends an attempt, and attempts are budgeted by the total account
++    // count, so this unused Codex account gives the revoked account its second request.
++    store.upsert_account(&codex_account("codex-unused", "tok-codex-unused"));
++    store.upsert_account(&copilot_account("copilot-revoked", "so-revoked-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++
++    let raw = r#"{"model":"microsoft-decision-1","state":{"message":"ok"},"questions":{"approved":{"type":"noul","instructions":"Approved?","criteria":{"true":"yes","false":"no"}}}}"#;
++    let response = post_systemone(&base, "/v1/systemone", raw).await;
++    assert_eq!(systemone_hits(mock, "so-revoked-1").len(), 2);
++    assert_eq!(
++        store.get_account("copilot-revoked").unwrap().status,
++        AccountStatus::AuthError
++    );
++    assert_eq!(response.status(), 401);
++    assert_eq!(
++        response.headers()["content-type"],
++        "text/plain; charset=utf-8"
++    );
++    assert_eq!(response.text().await.unwrap(), COPILOT_TOKEN_AUTH_FAILURE);
 +}
 +
 +/// A System One refusal cools only the classifier model on the account. It must not mark the
