@@ -114,18 +114,77 @@ These are recorded in the upstream branch's ADR. Act on them when the evidence a
   (Copilot Free, or an org policy that disables preview models). The patch cools the model on any
   System One 401/403. When a real refusal is observed, add its body to
   `docs/system-one.md`, and narrow the classification if needed.
+  - The one 401 body seen so far is not an entitlement refusal: Phase 0 got 401
+    `unauthorized: token authentication failed` from `GET /models` for a token Copilot does not
+    accept at all. Under the patch, that response on `/v1/systemone` only cools the classifier
+    model, so a revoked account stays healthy until a chat request hits it and marks it
+    `auth_error`. Consider classifying that body as `AuthFailed` on every endpoint and
+    model-scoping only the rest. Record the body in `docs/system-one.md` either way.
 - **429s.** A 429 on `/v1/systemone` cools the whole account, as on chat. Whether Copilot's
   classifier rate limit is shared with chat is unknown.
 - **Another surface.** Copilot also lists `gpt-6-luna-decisions` on `/v1/decisions`, the OpenAI
   Decisions API. Serving it would be another surface, with its own wire format.
 
-## 7. Copilot auto mode (patch 0002)
+## 7. Review findings on the System One patch
 
-State: `0002-copilot-auto-mode.patch` serves `"model": "auto"` through Copilot's model-session
-API. The live runs on 2026-12-01 used the GitHub CLI's OAuth token with underclass's headers, not a
-token from underclass's own device flow. With that token, Copilot's pick answered `/v1/responses`
-but returned 400 `no_available_model_endpoints` on `/v1/chat/completions`, the same as asking for
-the model directly. `docs/copilot-auto.md` lists the other open points.
+State: an independent review on 2026-12-01 at `f8a9417` found no blocker. From a fresh clone,
+`checks.underclass`, `system-one` (re-run with `--rebuild`: all probe assertions pass and stock
+upstream fails), and `image-package` pass. The committed patches equal a fresh export, and
+upstream's `cargo fmt --check` and `cargo test --locked` pass on the patched tree with no warnings.
+The VM test was not run (no KVM locally). These findings remain, most important first. Each is
+a change to `0001-system-one-surface.patch` (bump `revision`) or a decision to record here.
+
+- **A classifier call can redeem a banked Codex reset.** `proxy::run` calls
+  `ResetManager::maybe_reset` at the start of every request and again when selection saturates,
+  whatever the surface. `auto_codex_resets` defaults to `true`, so when every Codex account is
+  cooling, a `/v1/systemone` call redeems a Codex credit that cannot serve it. `/v1/messages`
+  already does the same upstream; the patch adds a frequent caller (a router classifies once per
+  turn).
+  - Next: pass the request surface to `maybe_reset` and return early unless a Codex account
+    serves that surface (`PoolCore::serves_surface`). The check lives in `resets.rs`, which is
+    already Codex-specific, so the proxy still names no backend (`backend-agnostic-core`). This
+    narrows `reset-only-on-live-codex-outage`, it does not break it. Add a test where a System One
+    request with a fully cooling Codex pool redeems nothing.
+- **The negative control proves only the probe's first assertion.** The probe stops at its first
+  failure, and stock upstream fails the first one (`/v1/systemone` answers 404, not 401). So the
+  control never shows that the body, stream, catalog, or accounting assertions can fail.
+  AGENTS.md's "keep each new assertion failing on `underclass-unpatched`" cannot be checked this
+  way. The Rust tests (`e2e_systemone_reaches_copilot_verbatim` and the unit tests in
+  `copilot.rs` and `proxy.rs`) do cover those behaviours.
+  - Next: either reword the AGENTS.md rule to what the control proves (the probe as a whole fails
+    on stock) and name the Rust test behind each later assertion, or make the probe report every
+    assertion and require each to fail on stock. Per-behaviour mutant builds would cost a Rust
+    build each.
+- **A refused account answers with a misleading 429.** When every System One account has the model
+  cooled after a refusal, the client gets 429 "all subscriptions for this model are out of quota;
+  retry when the pool resets" for the Copilot cooldown (`copilot_cooldown_secs`, 30 minutes by
+  default), not the upstream's 401/403.
+  - Next: decide whether to keep it, since it is consistent with a model-scoped cooldown, or to
+    return the last upstream refusal when every attempt was refused rather than out of quota. If
+    it changes, update `e2e_systemone_refusal_keeps_account_serving_chat`, which asserts the 429.
+
+Done when: each finding is fixed in the patch (with its test and contract) or has a recorded
+decision, and this item is deleted.
+
+## 8. Copilot quota snapshots (patch 0002)
+
+State: specified, not started. The spec is `docs/copilot-quota.md`: decisions already made (overage
+defaults to `allow`), the Phase 0 evidence, and eight ordered steps. Each step has its own
+completion criterion. It needs a live Copilot credential for step 1, approved by the owner through a
+device flow.
+
+Next: read `docs/copilot-quota.md` and start at its step 1.
+
+Done when: the spec's own "Done when" holds. Then delete this item.
+
+## 9. Copilot auto mode (`0002-copilot-auto-mode.patch`)
+
+State: the patch serves `"model": "auto"` through Copilot's model-session API. The live runs on
+2026-12-01 used the GitHub CLI's OAuth token with underclass's headers, not a token from
+underclass's own device flow. With that token, Copilot's pick answered `/v1/responses` but returned
+400 `no_available_model_endpoints` on `/v1/chat/completions`, the same as asking for the model
+directly. `docs/copilot-auto.md` lists the other open points. Item 8 also plans its quota work as
+patch 0002. Whichever lands second takes the next number.
 
 Next:
 
@@ -133,7 +192,10 @@ Next:
    `docs/copilot-auto.md` on both endpoints.
 2. Add `auto` assertions to the Nix probe, and keep its negative control. Stock upstream routes
    `auto` to Codex, so the assertions must fail on `underclass-unpatched`.
-3. Upstream the change to ghuntley/underclass, with an ADR, after the System One change (item 3).
+3. Item 7's Codex-reset finding also applies to `auto` requests. `maybe_reset` checks only the
+   Codex pool, not the requested model, and the proposed surface check would not stop an `auto`
+   request, because Codex serves the OpenAI surface. Cover this case in the same fix.
+4. Upstream the change to ghuntley/underclass, with an ADR, after the System One change (item 3).
 
-Done when: `auto` is verified on an account onboarded through underclass, the probe covers it, and
-upstream carries the change.
+Done when: `auto` is verified on an account onboarded through underclass, the probe covers it,
+item 7's reset fix covers `auto`, and upstream carries the change.
