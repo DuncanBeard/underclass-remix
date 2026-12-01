@@ -111,18 +111,7 @@ Done when: the spec's own "Done when" holds. Then delete this item.
 
 ## 9. A lone account gets no retry after its token refresh
 
-State: found on 2026-12-01 while reviewing the System One fixes. In upstream's `proxy::run`, the
-same-account retry after a forced token refresh spends one of the request's
-`max_attempts = total_accounts` attempts. In a pool with one account, a 401 or 403 triggers the
-refresh and the request ends there. The retry never happens, and the second 401 or 403 is never
-classified, so a revoked token never marks the account `auth_error`. That breaks the "one
-same-account retry per request" clause of `failover-bounded-by-accounts` on every surface. It also
-means the System One token-rejection fix needs a second account in the pool to take effect.
-Evidence: `e2e_systemone_revoked_token_marks_account_auth_error` with its unused Codex account
-removed sees one upstream hit, not two.
+Tracked in https://github.com/DuncanBeard/underclass-remix/issues/2, which holds the evidence, the
+decision (fold the fix into patch 0001), and the acceptance criteria.
 
-Next: carry the fix here as a patch. Count the post-refresh retry outside the attempt budget, add a
-one-account test, and drop the unused Codex account from the e2e test. Patch 0001 already rewords
-`failover-bounded-by-accounts`, so the fix can go there or in a patch of its own.
-
-Done when: a one-account pool retries once after a token refresh.
+Done when: issue #2 is closed. Then delete this item.
