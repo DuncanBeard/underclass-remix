@@ -1,8 +1,7 @@
 # Copilot System One: Microsoft-Decision-1 (research, 2026-11-30)
 
 What the GitHub Copilot API's classifier ("decision") models are, how they are called, and what that
-means for underclass. These findings back `third_party/underclass/0001-system-one-surface.patch`
-(proposed upstream with its ADR, "System One classifier surface").
+means for underclass. These findings back `third_party/underclass/0001-system-one-surface.patch`.
 
 ## Sources
 
@@ -122,7 +121,13 @@ Error bodies come back as `text/plain`, even when they are JSON.
 | `bool` instead of `noul` | 400 | `{"error":{"message":"The model provider rejected the request.","code":"upstream_request_rejected"}}` |
 | `model` omitted, or empty `questions` | 400 | `Bad Request` |
 | no `Authorization` | 400 | `bad request: missing required Authorization header` |
+| malformed bearer (not a Copilot token shape) | 400 | `bad request: Authorization header is badly formatted` |
+| token Copilot does not accept, for example a GitHub `ghu_` token as a direct bearer | 401 | `unauthorized: token authentication failed` |
 | token from another integration | 403 | `token not authorized for this integration` |
+
+The 400 and 401 rows above were observed on 2026-12-01. The 400 body is the same on `/v1/systemone`,
+`/chat/completions`, and `/responses`. The 401 body is the same on `/v1/systemone` and
+`/chat/completions`, so it says the token is bad everywhere, not that it may not use the classifier.
 
 Not observed: the refusal an account without access to the model gets (for example Copilot Free, or
 an org policy that disables preview models).
@@ -160,7 +165,18 @@ an org policy that disables preview models).
    counts.
 5. Token accounting works unchanged through the Responses usage field names.
 6. A refusal on this surface must not take the account out of chat rotation, because the shape of a
-   not-entitled refusal is unknown.
+   not-entitled refusal is unknown. The exception is `unauthorized: token authentication failed`,
+   which Copilot returns for a bad token on chat and System One alike. That body marks the account
+   `auth_error` on System One as it does on chat.
+7. When Copilot refuses the classifier on every System One account, the client gets the pool's
+   `429` `quota_exhausted`, not Copilot's 401 or 403. The request that met the refusal gets it,
+   and so does every request until the model cooldown ends. `Retry-After` is set to that end
+   (`copilot_cooldown_secs`, 30 minutes by default). The patch keeps the 429. Requests during the
+   cooldown never reach Copilot, so they have no refusal to relay, and relaying it on one request
+   only would give one pool state two error shapes. `Retry-After` is when the pool next asks
+   Copilot, and upstream answers Anthropic's model-scoped cooldown the same way. The operator still
+   sees the refusal. Its usage row keeps Copilot's status, and the server logs `model_cooling` with
+   the account label.
 
 ## Live verification (2026-11-30, commit 8c6bea4)
 

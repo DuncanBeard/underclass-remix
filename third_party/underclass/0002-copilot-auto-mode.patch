@@ -51,7 +51,7 @@ the session before the drop does not store it back.
  create mode 100644 src/copilot_auto.rs
 
 diff --git a/src/copilot.rs b/src/copilot.rs
-index 8adefdf..394135f 100644
+index 3f3da28..17a9a66 100644
 --- a/src/copilot.rs
 +++ b/src/copilot.rs
 @@ -1,12 +1,23 @@
@@ -187,8 +187,8 @@ index 8adefdf..394135f 100644
  }
  
  /// Whether an endpoint is the System One classifier API: `/v1/systemone`, or the root
-@@ -359,7 +454,327 @@ fn is_system_one(endpoint: &str) -> bool {
-     endpoint.ends_with("/systemone")
+@@ -365,7 +460,327 @@ fn is_token_auth_failure(body: &str) -> bool {
+     body.contains("token authentication failed")
  }
  
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,7 +515,7 @@ index 8adefdf..394135f 100644
      fn base_for(&self, account: &Account) -> String {
          api_base(account)
      }
-@@ -485,6 +900,63 @@ impl Backend for CopilotBackend {
+@@ -492,6 +907,63 @@ impl Backend for CopilotBackend {
          }
          let _ = account;
      }
@@ -579,7 +579,7 @@ index 8adefdf..394135f 100644
  }
  
  pub fn fallback_catalog() -> Vec<ModelInfo> {
-@@ -511,11 +983,15 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
+@@ -518,11 +990,15 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
  mod tests {
      use super::*;
      use crate::models::Outcome;
@@ -596,7 +596,7 @@ index 8adefdf..394135f 100644
          let mut body =
              json!({"stream": true, "stream_options": {"include_usage": false, "other": 1}});
          assert!(!backend.auto_stream_usage("/v1/chat/completions", &mut body));
-@@ -530,7 +1006,7 @@ mod tests {
+@@ -537,7 +1013,7 @@ mod tests {
  
      #[test]
      fn enterprise_urls_rewrite_to_copilot_api_host() {
@@ -605,7 +605,7 @@ index 8adefdf..394135f 100644
          let mut account = crate::flows::new_account(BackendId::Copilot, "x".into());
          assert_eq!(
              backend.rewrite_url("/v1/responses", &account),
-@@ -599,7 +1075,7 @@ mod tests {
+@@ -606,7 +1082,7 @@ mod tests {
  
      #[test]
      fn serves_system_one_alongside_openai() {
@@ -614,7 +614,7 @@ index 8adefdf..394135f 100644
          assert_eq!(backend.surfaces(), &[Surface::OpenAI, Surface::SystemOne]);
          let account = crate::flows::new_account(BackendId::Copilot, "x".into());
          assert_eq!(
-@@ -610,7 +1086,7 @@ mod tests {
+@@ -617,7 +1093,7 @@ mod tests {
  
      #[test]
      fn system_one_bodies_travel_verbatim() {
@@ -623,10 +623,10 @@ index 8adefdf..394135f 100644
          assert!(backend.forward_body_verbatim("/v1/systemone"));
          assert!(backend.forward_body_verbatim("/systemone"));
          assert!(!backend.forward_body_verbatim("/v1/chat/completions"));
-@@ -619,9 +1095,7 @@ mod tests {
+@@ -626,9 +1102,7 @@ mod tests {
  
      #[test]
-     fn system_one_credential_rejection_cools_only_the_model() {
+     fn system_one_distinguishes_invalid_tokens_from_model_refusals() {
 -        let backend = CopilotBackend {
 -            cooldown_ms: 60_000,
 -        };
@@ -634,7 +634,7 @@ index 8adefdf..394135f 100644
          let headers = HeaderMap::new();
          for endpoint in ["/v1/systemone", "/systemone"] {
              for status in [401, 403] {
-@@ -648,6 +1122,433 @@ mod tests {
+@@ -666,6 +1140,433 @@ mod tests {
          }
      }
  
@@ -2483,7 +2483,7 @@ index b96b202..8d331c5 100644
          false
      }
 diff --git a/src/proxy.rs b/src/proxy.rs
-index 66aa381..f1a6b78 100644
+index b4ada0a..0752e83 100644
 --- a/src/proxy.rs
 +++ b/src/proxy.rs
 @@ -1,7 +1,7 @@
@@ -2495,7 +2495,7 @@ index 66aa381..f1a6b78 100644
  use crate::store::Store;
  use crate::store::{UpstreamEvent, UsageRecord};
  use crate::tokens::TokenManager;
-@@ -643,7 +643,8 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+@@ -661,7 +661,8 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
  /// the next account tried. Upstream error bodies MUST be preserved and
  /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
  /// was ever received). An upstream 401 or 403 MUST trigger exactly one forced token refresh and one
@@ -2505,7 +2505,7 @@ index 66aa381..f1a6b78 100644
  /// `classify_endpoint`: it yields `AuthFailed` (the account is marked `auth_error`) unless the
  /// backend scopes the rejection to the requested model, in which case only that model MUST be
  /// cooled on the account. A failed refresh MUST classify the account `AuthFailed`. Either way the
-@@ -654,7 +655,7 @@ async fn attempt_account(
+@@ -672,7 +673,7 @@ async fn attempt_account(
      endpoint: &str,
      target: &str,
      surface: Surface,
@@ -2514,7 +2514,7 @@ index 66aa381..f1a6b78 100644
      sticky: Option<&str>,
      selection: &Selection,
      body_bytes: axum::body::Bytes,
-@@ -731,6 +732,30 @@ async fn attempt_account(
+@@ -749,6 +750,30 @@ async fn attempt_account(
          client_headers,
          &mut headers,
      );
@@ -2545,7 +2545,7 @@ index 66aa381..f1a6b78 100644
      let fallback_body = outbound_body.clone();
      let auto_usage = !state
          .stream_usage_unsupported
-@@ -873,6 +898,7 @@ async fn attempt_account(
+@@ -891,6 +916,7 @@ async fn attempt_account(
              record.output_tokens = Some(counts.output_tokens);
          }
          persist_usage(&state.store, &record);
@@ -2553,7 +2553,7 @@ index 66aa381..f1a6b78 100644
          match state.tokens.force_refresh(&selection.account_id).await {
              Ok(_) => {
                  report_outcome(state, &selection.account_id, Outcome::Transient);
-@@ -935,11 +961,11 @@ async fn attempt_account(
+@@ -953,11 +979,11 @@ async fn attempt_account(
              now_ms(),
          );
          if let Outcome::ModelQuotaExhausted { until_ms } = outcome {
@@ -2570,7 +2570,7 @@ index 66aa381..f1a6b78 100644
              let mut event = event_for(&record, "quota_cooling", "http", record.error_code.clone());
              event.until_ms = Some(until_ms);
              state.store.insert_upstream_event(&event);
-@@ -947,7 +973,7 @@ async fn attempt_account(
+@@ -965,7 +991,7 @@ async fn attempt_account(
                  &selection.account_id,
                  label,
                  "model_cooling",
@@ -2579,7 +2579,7 @@ index 66aa381..f1a6b78 100644
              );
          }
          if let Some(new_status) = {
-@@ -1144,6 +1170,111 @@ async fn attempt_account(
+@@ -1162,6 +1188,111 @@ async fn attempt_account(
      }
  }
  
@@ -2692,10 +2692,10 @@ index 66aa381..f1a6b78 100644
  /// `hold_until_output` MUST buffer upstream chunks (fed to the tap, in order) only until the tap
  /// sees model output or a terminal event, the stream ends or errors, `PRE_OUTPUT_HOLD` elapses,
 diff --git a/tests/e2e.rs b/tests/e2e.rs
-index 4fd872f..19e876d 100644
+index 405f4a3..a0f94e0 100644
 --- a/tests/e2e.rs
 +++ b/tests/e2e.rs
-@@ -28,6 +28,166 @@ struct MockState {
+@@ -30,6 +30,166 @@ struct MockState {
      forbidden: std::collections::HashMap<String, u32>,
      /// System One requests as received: (path, bearer, raw body).
      systemone: VecDeque<(String, String, String)>,
@@ -2862,7 +2862,7 @@ index 4fd872f..19e876d 100644
  }
  
  async fn mock_responses(
-@@ -56,6 +216,54 @@ async fn mock_responses(
+@@ -58,6 +218,54 @@ async fn mock_responses(
              .into_response();
      }
  
@@ -2917,7 +2917,7 @@ index 4fd872f..19e876d 100644
      let remaining = state
          .lock()
          .unwrap()
-@@ -429,12 +637,25 @@ fn model(id: &str) -> ModelInfo {
+@@ -438,12 +646,25 @@ fn model(id: &str) -> ModelInfo {
  async fn spawn_app(
      store: Arc<Store>,
      cooldown_ms: i64,
@@ -2944,7 +2944,7 @@ index 4fd872f..19e876d 100644
      backends.insert(BackendId::Claude, Arc::new(ClaudeBackend { cooldown_ms }));
      let core = PoolCore::new(&store, backend_surfaces(&backends));
      let pool = Arc::new(Mutex::new(core));
-@@ -1698,3 +1919,442 @@ async fn e2e_systemone_refusal_keeps_account_serving_chat() {
+@@ -1732,3 +1953,442 @@ async fn e2e_systemone_refusal_keeps_account_serving_chat() {
      let body: serde_json::Value = chat.json().await.unwrap();
      assert_eq!(body["account"], "so-deny-1");
  }

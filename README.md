@@ -24,8 +24,11 @@ System One (0001):
 - The request body is forwarded byte for byte, because the classifier's answers depend on the
   order of its JSON keys.
 - If Copilot refuses an account the classifier, only that model is cooled on the account; the
-  account keeps serving chat.
+  account keeps serving chat. A token Copilot rejects outright (`unauthorized: token
+  authentication failed`) still marks the account `auth_error`.
 - Calls are accounted like any other: tokens, outcome, error code.
+- A System One or `/v1/messages` request never redeems a banked Codex reset, because Codex cannot
+  serve it. Upstream redeems one for any request while every Codex account is cooling.
 
 The wire protocol, the probes behind these choices, and a live run against Copilot are in
 [docs/system-one.md](docs/system-one.md).
@@ -149,8 +152,8 @@ flowchart LR
 - **Patches change only `src/` and `tests/`.** They never touch `Cargo.lock`: `overrideAttrs`
   reuses upstream's vendored Rust dependencies, so a patch that changed them would also have to
   override `cargoDeps`. `scripts/refresh-patches.sh` refuses such a stack.
-- **The patch carries code and tests, not docs.** The ADR and README changes belong to the upstream
-  pull request. Leaving them out means upstream edits to its docs can never break the patch.
+- **The patch carries code and tests, not docs.** This repository's own docs, such as
+  `docs/system-one.md`, describe the patches, so upstream edits to its docs can never break one.
 - **The image function is vendored for now.** `nix/docker.nix` is an unchanged copy of upstream's
   work-in-progress `lib.mkDockerImage` (its ADR 0027). `flake.nix` uses upstream's own function as
   soon as the pinned upstream exports it; delete the copy then.
@@ -168,14 +171,15 @@ scripts/refresh-patches.sh && (cd .patch-work/underclass && nix develop --no-pur
 
 - `nix flake check` builds the patched package, runs the System One probe, checks the image, and
   runs upstream's own NixOS service test on the remix module. The VM test needs KVM.
-- The probe is a negative-controlled test. It runs the real binary against a mock Copilot and checks:
-  - routing to the Copilot account and the upstream path;
-  - the credential swap and the byte-for-byte body;
-  - stream handling, catalog filtering, and accounting;
-  - that no credential reaches the server log.
+- The System One probe runs the real binary against a mock Copilot. All checks must pass on the
+  patched build:
+  - Patch checks: proxy-key enforcement; for both routes, HTTP 200, relayed answers, the exact
+    upstream path, the pooled credential, and the byte-for-byte request body; a single JSON
+    response to `"stream": true`; and usage accounting.
+  - Guards: `/v1/models` lists chat models only, and no credential reaches the server log.
 
-  Then it runs the same probe on stock upstream, which **must fail**. Otherwise the assertions
-  would prove nothing.
+  The probe then runs with `--stock` on unpatched upstream. Each patch check must fail, and each
+  guard must pass.
 - The container smoke test checks:
   - the uid, the volume, and the minted keys;
   - that `/v1/systemone` and `/systemone` exist (stock underclass answers 404);
@@ -229,11 +233,12 @@ in `.patch-work/underclass` and run `git am --continue` there. Then run
 3. Run `scripts/refresh-patches.sh --export`.
 4. Bump `revision` in `nix/publish.json` and commit.
 
-## Upstreaming
+## Upstream stays read-only
 
-Both changes are meant for upstream. When upstream merges one, delete its patch. When
-upstream exports `lib.mkDockerImage`, delete `nix/docker.nix`. This repository then only builds and
-publishes images.
+Nothing goes back to ghuntley/underclass. Every change, including a fix to upstream's own code,
+ships here as a numbered patch and stays here. Each upstream bump re-applies the stack (see
+[Bumping upstream](#bumping-upstream)). If upstream ever exports `lib.mkDockerImage`, delete
+`nix/docker.nix`.
 
 ## License
 

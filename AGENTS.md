@@ -4,6 +4,10 @@ This repository builds ghuntley/underclass with local patches, as a Nix package,
 OCI image. It holds no upstream source: upstream is the `underclass` flake input, pinned in
 `flake.lock`. Read README.md before changing the build or CI.
 
+**Upstream is read-only.** Every change to underclass, including a fix to upstream's own code, ships
+here as a patch and stays here. Plans never include a fork, an upstream pull request, or an upstream
+issue.
+
 **Pending work** (unfinished tasks, their state, and when each is done): `docs/pending-work.md`.
 Read it before starting a task here.
 
@@ -28,11 +32,27 @@ patches differ from that export.
 - In `.patch-work/underclass`: `nix develop --no-pure-eval -c bash -c 'cargo fmt --check && cargo test --locked'`.
 - `bash tests/container-smoke.sh <image:tag>` after `docker load < $(nix build --print-out-paths .#dockerImage)`.
 
-A probe or smoke assertion is only useful if stock upstream fails it. Keep each new assertion
-failing on `underclass-unpatched`.
+The System One probe's `--stock` mode requires each patch check to fail on `underclass-unpatched`
+and each guard to pass. For container smoke tests, verify by hand that stock upstream fails each
+new assertion.
 
 ## Vendored image
 
 `nix/docker.nix` is an unchanged copy of upstream's `lib.mkDockerImage`. Keep it identical to
 upstream, and delete it once the pinned upstream exports `lib.mkDockerImage` (flake.nix then uses
 upstream's).
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues on DuncanBeard/underclass-remix; run `gh` through WSL. See
+`docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.

@@ -18,16 +18,24 @@ classify_endpoint lets a backend classify an error by the endpoint that
 returned it. Copilot maps a System One 401/403 to a model-scoped cooldown, so
 an account refused the classifier stays healthy and keeps serving chat; the
 failover-bounded-by-accounts contract now routes a second 401/403 through it.
+The exception is Copilot's rejection of the token itself ("unauthorized: token
+authentication failed", the same on every endpoint), which still marks the
+account auth_error.
+
+maybe_reset takes the request surface and redeems a banked Codex reset only
+for a surface Codex serves, so a System One or Anthropic request never spends
+a Codex credit that cannot serve it.
 ---
  src/claude.rs       |   4 +-
- src/copilot.rs      |  92 +++++++++++++++++++++-
- src/main.rs         |  10 ++-
+ src/copilot.rs      | 110 +++++++++++++++++++++-
+ src/main.rs         |  10 +-
  src/models.rs       |   3 +
  src/provider.rs     |  21 ++++-
- src/proxy.rs        |  72 +++++++++++++++---
- tests/e2e.rs        | 182 +++++++++++++++++++++++++++++++++++++++++++-
- tests/properties.rs |  73 ++++++++++++++----
- 8 files changed, 417 insertions(+), 40 deletions(-)
+ src/proxy.rs        |  96 +++++++++++++++++---
+ src/resets.rs       |  76 +++++++++++-----
+ tests/e2e.rs        | 216 +++++++++++++++++++++++++++++++++++++++++++-
+ tests/properties.rs |  73 +++++++++++----
+ 9 files changed, 541 insertions(+), 68 deletions(-)
 
 diff --git a/src/claude.rs b/src/claude.rs
 index c755492..fe8644b 100644
@@ -45,10 +53,10 @@ index c755492..fe8644b 100644
      }
  
 diff --git a/src/copilot.rs b/src/copilot.rs
-index 67cc163..8adefdf 100644
+index 67cc163..3f3da28 100644
 --- a/src/copilot.rs
 +++ b/src/copilot.rs
-@@ -353,6 +353,12 @@ pub struct CopilotBackend {
+@@ -353,6 +353,18 @@ pub struct CopilotBackend {
      pub cooldown_ms: i64,
  }
  
@@ -58,10 +66,16 @@ index 67cc163..8adefdf 100644
 +    endpoint.ends_with("/systemone")
 +}
 +
++/// Whether an error body is Copilot's rejection of the bearer token itself. Copilot answers a token
++/// it does not accept with `401 unauthorized: token authentication failed` on every endpoint.
++fn is_token_auth_failure(body: &str) -> bool {
++    body.contains("token authentication failed")
++}
++
  impl CopilotBackend {
      fn base_for(&self, account: &Account) -> String {
          api_base(account)
-@@ -393,8 +399,40 @@ impl Backend for CopilotBackend {
+@@ -393,8 +405,41 @@ impl Backend for CopilotBackend {
          BackendId::Copilot
      }
  
@@ -82,10 +96,11 @@ index 67cc163..8adefdf 100644
 +    }
 +
 +    /// @cc [owner:ghuntley,label:pool] copilot-system-one-rejection-model-scoped
-+    /// On a System One endpoint, a 401 or 403 MUST yield `Outcome::ModelQuotaExhausted` until
-+    /// `now_ms + cooldown_ms` and MUST NOT yield `AuthFailed`, so an account refused the classifier
-+    /// keeps serving chat. Every other status, and every status on other endpoints, MUST classify
-+    /// exactly as `classify`.
++    /// On a System One endpoint, a 401 or 403 without `token authentication failed` in the body
++    /// MUST yield `Outcome::ModelQuotaExhausted` until `now_ms.saturating_add(cooldown_ms)`, so an
++    /// account refused the classifier keeps serving chat. All other responses MUST classify
++    /// exactly as `classify`, including a System One 401 or 403 with that text in the body, which
++    /// yields `AuthFailed` because Copilot rejected the token on every endpoint.
 +    fn classify_endpoint(
 +        &self,
 +        endpoint: &str,
@@ -94,7 +109,7 @@ index 67cc163..8adefdf 100644
 +        headers: &HeaderMap,
 +        now_ms: i64,
 +    ) -> crate::models::Outcome {
-+        if is_system_one(endpoint) && matches!(status, 401 | 403) {
++        if is_system_one(endpoint) && matches!(status, 401 | 403) && !is_token_auth_failure(body) {
 +            return crate::models::Outcome::ModelQuotaExhausted {
 +                until_ms: now_ms.saturating_add(self.cooldown_ms),
 +            };
@@ -103,7 +118,7 @@ index 67cc163..8adefdf 100644
      }
  
      fn default_cooldown_ms(&self) -> i64 {
-@@ -472,6 +510,7 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
+@@ -472,6 +517,7 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -111,7 +126,7 @@ index 67cc163..8adefdf 100644
      use serde_json::json;
  
      #[test]
-@@ -558,6 +597,57 @@ mod tests {
+@@ -558,6 +604,68 @@ mod tests {
          assert_eq!(gpt41.context, 1_000_000);
      }
  
@@ -136,13 +151,24 @@ index 67cc163..8adefdf 100644
 +    }
 +
 +    #[test]
-+    fn system_one_credential_rejection_cools_only_the_model() {
++    fn system_one_distinguishes_invalid_tokens_from_model_refusals() {
 +        let backend = CopilotBackend {
 +            cooldown_ms: 60_000,
 +        };
 +        let headers = HeaderMap::new();
 +        for endpoint in ["/v1/systemone", "/systemone"] {
 +            for status in [401, 403] {
++                assert_eq!(
++                    backend.classify_endpoint(
++                        endpoint,
++                        status,
++                        "unauthorized: token authentication failed\n",
++                        &headers,
++                        1_000,
++                    ),
++                    Outcome::AuthFailed,
++                    "{endpoint} {status}"
++                );
 +                assert_eq!(
 +                    backend.classify_endpoint(endpoint, status, "forbidden", &headers, 1_000),
 +                    Outcome::ModelQuotaExhausted { until_ms: 61_000 },
@@ -263,7 +289,7 @@ index 528baf0..b96b202 100644
  
  pub type BackendMap = std::collections::HashMap<BackendId, std::sync::Arc<dyn Backend>>;
 diff --git a/src/proxy.rs b/src/proxy.rs
-index b3844a1..66aa381 100644
+index b3844a1..b4ada0a 100644
 --- a/src/proxy.rs
 +++ b/src/proxy.rs
 @@ -221,8 +221,12 @@ pub fn extract_sticky_key(body: &Value, session_header: Option<&str>) -> Option<
@@ -307,7 +333,7 @@ index b3844a1..66aa381 100644
      };
      let client_headers = req.headers().clone();
      let session_header = client_headers
-@@ -446,6 +462,8 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+@@ -446,11 +462,19 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
      let sticky = match surface {
          Surface::Anthropic => crate::claude::sticky_key(&client_headers, &body),
          Surface::OpenAI => extract_sticky_key(&body, session_header.as_deref()),
@@ -316,7 +342,34 @@ index b3844a1..66aa381 100644
      };
  
      state
-@@ -557,6 +575,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+         .resets
+-        .maybe_reset(&state.pool, &state.store, &state.tokens, &request_id)
++        .maybe_reset(
++            &state.pool,
++            &state.store,
++            &state.tokens,
++            surface,
++            &request_id,
++        )
+         .await;
+ 
+     let total_accounts = state.pool.lock().unwrap().accounts.len().max(1);
+@@ -490,7 +514,13 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+             // usage fetches, during which cooling deadlines may pass even if nothing was redeemed.
+             state
+                 .resets
+-                .maybe_reset(&state.pool, &state.store, &state.tokens, &request_id)
++                .maybe_reset(
++                    &state.pool,
++                    &state.store,
++                    &state.tokens,
++                    surface,
++                    &request_id,
++                )
+                 .await;
+             selection = state.pool.lock().unwrap().select_excluding(
+                 now_ms(),
+@@ -557,6 +587,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
              &request_id,
              &endpoint,
              &target,
@@ -324,7 +377,22 @@ index b3844a1..66aa381 100644
              &model,
              sticky.as_deref(),
              &selection,
-@@ -624,13 +643,17 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+@@ -584,7 +615,13 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+                     reset_after_quota = true;
+                     if state
+                         .resets
+-                        .maybe_reset(&state.pool, &state.store, &state.tokens, &request_id)
++                        .maybe_reset(
++                            &state.pool,
++                            &state.store,
++                            &state.tokens,
++                            surface,
++                            &request_id,
++                        )
+                         .await
+                     {
+                         max_attempts += 1;
+@@ -624,13 +661,17 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
  /// the next account tried. Upstream error bodies MUST be preserved and
  /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
  /// was ever received). An upstream 401 or 403 MUST trigger exactly one forced token refresh and one
@@ -344,7 +412,7 @@ index b3844a1..66aa381 100644
      model: &str,
      sticky: Option<&str>,
      selection: &Selection,
-@@ -715,8 +738,9 @@ async fn attempt_account(
+@@ -715,8 +756,9 @@ async fn attempt_account(
          .unwrap()
          .contains(&selection.backend)
          && backend.auto_stream_usage(endpoint, &mut outbound_body);
@@ -356,7 +424,7 @@ index b3844a1..66aa381 100644
          body_bytes.to_vec()
      } else {
          backend.prepare_body(&mut outbound_body);
-@@ -903,7 +927,13 @@ async fn attempt_account(
+@@ -903,7 +945,13 @@ async fn attempt_account(
                  record.error_code.clone(),
              ));
          }
@@ -371,7 +439,7 @@ index b3844a1..66aa381 100644
          if let Outcome::ModelQuotaExhausted { until_ms } = outcome {
              state
                  .pool
-@@ -986,7 +1016,7 @@ async fn attempt_account(
+@@ -986,7 +1034,7 @@ async fn attempt_account(
              .cloned()
              .unwrap_or(http::HeaderValue::from_static("application/json"));
          let status_code = status;
@@ -380,7 +448,7 @@ index b3844a1..66aa381 100644
          let mut stream = response.bytes_stream();
          let mut finish = UsageFinish {
              store: state.store.clone(),
-@@ -1319,11 +1349,31 @@ mod tests {
+@@ -1319,11 +1367,31 @@ mod tests {
      #[test]
      fn stream_request_overrides_incorrect_json_content_type() {
          let body = json!({"stream": true});
@@ -415,11 +483,178 @@ index b3844a1..66aa381 100644
 -        assert!(!usage_is_stream(&json!({}), b"application/json"));
      }
  }
+diff --git a/src/resets.rs b/src/resets.rs
+index 28a78a0..bb89487 100644
+--- a/src/resets.rs
++++ b/src/resets.rs
+@@ -1,6 +1,6 @@
+ //! Codex usage snapshots and banked reset redemption.
+ use crate::logging;
+-use crate::models::{Account, AccountStatus, BackendId, now_ms};
++use crate::models::{Account, AccountStatus, BackendId, Surface, now_ms};
+ use crate::pool::PoolCore;
+ use crate::store::Store;
+ use crate::tokens::TokenManager;
+@@ -172,9 +172,12 @@ pub fn blocked_cooling_deadline(status: AccountStatus, current: i64, recovery: i
+     }
+ }
+ 
+-/// Cheap pre-check so requests do not queue on the reset lock while a Codex account can serve.
+-fn codex_pool_blocked(pool: &Arc<Mutex<PoolCore>>, now: i64) -> bool {
++/// Cheap pre-check before queuing on the reset lock for a request Codex could serve.
++fn codex_pool_blocked(pool: &Arc<Mutex<PoolCore>>, surface: Surface, now: i64) -> bool {
+     let mut core = pool.lock().unwrap();
++    if !core.serves_surface(BackendId::Codex, surface) {
++        return false;
++    }
+     core.sweep(now);
+     let mut codex = core
+         .accounts
+@@ -438,16 +441,18 @@ impl ResetManager {
+     }
+ 
+     /// @cc [owner:ghuntley,label:pool] reset-only-on-live-codex-outage
+-    /// Redemption MUST occur only for a live request when no enabled Codex account is healthy,
+-    /// and MUST consume at most one credit per attempt across the entire Codex pool.
++    /// Redemption MUST occur only for a live request on a surface Codex serves when no enabled
++    /// Codex account is healthy, and MUST consume at most one credit per attempt across the
++    /// entire Codex pool.
+     pub async fn maybe_reset(
+         &self,
+         pool: &Arc<Mutex<PoolCore>>,
+         store: &Store,
+         tokens: &TokenManager,
++        surface: Surface,
+         request_id: &str,
+     ) -> bool {
+-        if !self.enabled || !codex_pool_blocked(pool, now_ms()) {
++        if !self.enabled || !codex_pool_blocked(pool, surface, now_ms()) {
+             return false;
+         }
+         let _guard = self.lock.lock().await;
+@@ -806,21 +811,14 @@ fn expiry_ms(value: Option<&str>) -> Option<i64> {
+ #[cfg(test)]
+ mod tests {
+     /// The surfaces the reset tests route over.
+-    fn test_surfaces()
+-    -> std::collections::HashMap<crate::models::BackendId, Vec<crate::models::Surface>> {
+-        std::collections::HashMap::from([
+-            (
+-                crate::models::BackendId::Codex,
+-                vec![crate::models::Surface::OpenAI],
+-            ),
++    fn test_surfaces() -> HashMap<BackendId, Vec<Surface>> {
++        HashMap::from([
++            (BackendId::Codex, vec![Surface::OpenAI]),
+             (
+-                crate::models::BackendId::Copilot,
+-                vec![crate::models::Surface::OpenAI],
+-            ),
+-            (
+-                crate::models::BackendId::Claude,
+-                vec![crate::models::Surface::Anthropic],
++                BackendId::Copilot,
++                vec![Surface::OpenAI, Surface::SystemOne],
+             ),
++            (BackendId::Claude, vec![Surface::Anthropic]),
+         ])
+     }
+ 
+@@ -1135,6 +1133,34 @@ mod tests {
+         server.abort();
+     }
+ 
++    #[tokio::test]
++    async fn only_codex_surface_requests_redeem_a_reset() {
++        let mock = Arc::new(MockState::default());
++        mock.has_credit.store(true, Ordering::SeqCst);
++        let (base, server) = mock_server(mock.clone()).await;
++        let store = Arc::new(Store::in_memory().unwrap());
++        store.upsert_account(&cooling_account("account-1"));
++        let pool = Arc::new(Mutex::new(PoolCore::new(&store, test_surfaces())));
++        let client = reqwest::Client::new();
++        let tokens = TokenManager::new(store.clone(), client.clone());
++        let manager = ResetManager::new(client, base, true);
++
++        for surface in [Surface::SystemOne, Surface::Anthropic] {
++            let readmitted = manager
++                .maybe_reset(&pool, &store, &tokens, surface, "non-codex-request")
++                .await;
++            assert_eq!(mock.consumes.load(Ordering::SeqCst), 0, "{surface:?}");
++            assert!(!readmitted, "{surface:?}");
++        }
++        assert!(
++            manager
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "openai-request")
++                .await
++        );
++        assert_eq!(mock.consumes.load(Ordering::SeqCst), 1);
++        server.abort();
++    }
++
+     #[tokio::test]
+     async fn concurrent_outage_requests_redeem_once_and_readmit() {
+         let mock = Arc::new(MockState::default());
+@@ -1173,8 +1199,8 @@ mod tests {
+         let tokens = TokenManager::new(store.clone(), client.clone());
+         let manager = ResetManager::new(client, base.clone(), true);
+         let (first, second) = tokio::join!(
+-            manager.maybe_reset(&pool, &store, &tokens, "request-1"),
+-            manager.maybe_reset(&pool, &store, &tokens, "request-2")
++            manager.maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "request-1"),
++            manager.maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "request-2")
+         );
+         assert!(first || second);
+         assert_eq!(mock.consumes.load(Ordering::SeqCst), 1);
+@@ -1185,7 +1211,7 @@ mod tests {
+         assert!(store.reset_attempt("account-1").is_none());
+         assert!(
+             !manager
+-                .maybe_reset(&pool, &store, &tokens, "healthy-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "healthy-request")
+                 .await
+         );
+ 
+@@ -1202,14 +1228,14 @@ mod tests {
+         let failed = ResetManager::new(reqwest::Client::new(), base.clone(), true);
+         assert!(
+             !failed
+-                .maybe_reset(&pool, &store, &tokens, "failed-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "failed-request")
+                 .await
+         );
+         assert!(store.reset_attempt("account-1").is_some());
+         let restarted = ResetManager::new(reqwest::Client::new(), base.clone(), true);
+         assert!(
+             restarted
+-                .maybe_reset(&pool, &store, &tokens, "retry-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "retry-request")
+                 .await
+         );
+         {
+@@ -1233,7 +1259,7 @@ mod tests {
+         let no_credit = ResetManager::new(reqwest::Client::new(), base, true);
+         assert!(
+             !no_credit
+-                .maybe_reset(&pool, &store, &tokens, "no-credit-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "no-credit-request")
+                 .await
+         );
+         assert_eq!(mock.consumes.load(Ordering::SeqCst), 3);
 diff --git a/tests/e2e.rs b/tests/e2e.rs
-index 9acb59b..4fd872f 100644
+index 9acb59b..405f4a3 100644
 --- a/tests/e2e.rs
 +++ b/tests/e2e.rs
-@@ -26,6 +26,8 @@ struct MockState {
+@@ -16,6 +16,8 @@ use underclass::proxy::AppState;
+ use underclass::store::Store;
+ use underclass::tokens::TokenManager;
+ 
++const COPILOT_TOKEN_AUTH_FAILURE: &str = "unauthorized: token authentication failed\n";
++
+ #[derive(Default)]
+ struct MockState {
+     failing: BTreeSet<String>,
+@@ -26,6 +28,8 @@ struct MockState {
      /// Remaining 403 responses to serve per bearer token, modelling a redemption-triggered
      /// credential rejection that a token refresh clears.
      forbidden: std::collections::HashMap<String, u32>,
@@ -428,7 +663,7 @@ index 9acb59b..4fd872f 100644
  }
  
  async fn mock_responses(
-@@ -78,6 +80,37 @@ async fn mock_responses(
+@@ -78,6 +82,44 @@ async fn mock_responses(
              .into_response();
      }
  
@@ -440,6 +675,13 @@ index 9acb59b..4fd872f 100644
 +            bearer.clone(),
 +            body.clone(),
 +        ));
++        if bearer.starts_with("so-revoked-") {
++            return (
++                axum::http::StatusCode::UNAUTHORIZED,
++                COPILOT_TOKEN_AUTH_FAILURE,
++            )
++                .into_response();
++        }
 +        if bearer.starts_with("so-deny-") {
 +            return (
 +                axum::http::StatusCode::FORBIDDEN,
@@ -466,7 +708,7 @@ index 9acb59b..4fd872f 100644
      // A model-scoped refusal applies to one model only, the way Anthropic's weekly
      // other-models window does.
      let requested_model = serde_json::from_str::<serde_json::Value>(&body)
-@@ -441,13 +474,17 @@ async fn spawn_app(
+@@ -441,13 +483,17 @@ async fn spawn_app(
              "/messages/count_tokens",
              axum::routing::post(underclass::proxy::messages),
          )
@@ -485,7 +727,7 @@ index 9acb59b..4fd872f 100644
          .route(
              "/messages",
              axum::routing::post(underclass::proxy::messages),
-@@ -456,6 +493,10 @@ async fn spawn_app(
+@@ -456,6 +502,10 @@ async fn spawn_app(
              "/messages/count_tokens",
              axum::routing::post(underclass::proxy::messages),
          )
@@ -496,7 +738,7 @@ index 9acb59b..4fd872f 100644
          .route_layer(axum::middleware::from_fn_with_state(
              state.clone(),
              underclass::proxy::require_proxy_key,
-@@ -493,7 +534,7 @@ async fn spawn_app(
+@@ -493,7 +543,7 @@ async fn spawn_app(
          ));
      let app = axum::Router::new()
          .nest("/v1", v1)
@@ -505,7 +747,7 @@ index 9acb59b..4fd872f 100644
          .merge(admin)
          .layer(axum::middleware::from_fn(
              underclass::correlation::middleware,
-@@ -1520,3 +1561,140 @@ async fn e2e_anthropic_messages_alias_serves_the_same_surface() {
+@@ -1520,3 +1570,165 @@ async fn e2e_anthropic_messages_alias_serves_the_same_surface() {
          .any(|token| token == "claude-alias-token");
      assert!(served, "the alias reached the upstream");
  }
@@ -599,6 +841,31 @@ index 9acb59b..4fd872f 100644
 +            .unwrap();
 +        assert_eq!(anonymous.status(), 401, "{route}");
 +    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_systemone_revoked_token_marks_account_auth_error() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    // The post-refresh retry spends an attempt, and attempts are budgeted by the total account
++    // count, so this unused Codex account gives the revoked account its second request.
++    store.upsert_account(&codex_account("codex-unused", "tok-codex-unused"));
++    store.upsert_account(&copilot_account("copilot-revoked", "so-revoked-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++
++    let raw = r#"{"model":"microsoft-decision-1","state":{"message":"ok"},"questions":{"approved":{"type":"noul","instructions":"Approved?","criteria":{"true":"yes","false":"no"}}}}"#;
++    let response = post_systemone(&base, "/v1/systemone", raw).await;
++    assert_eq!(systemone_hits(mock, "so-revoked-1").len(), 2);
++    assert_eq!(
++        store.get_account("copilot-revoked").unwrap().status,
++        AccountStatus::AuthError
++    );
++    assert_eq!(response.status(), 401);
++    assert_eq!(
++        response.headers()["content-type"],
++        "text/plain; charset=utf-8"
++    );
++    assert_eq!(response.text().await.unwrap(), COPILOT_TOKEN_AUTH_FAILURE);
 +}
 +
 +/// A System One refusal cools only the classifier model on the account. It must not mark the
