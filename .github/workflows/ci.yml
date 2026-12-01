@@ -75,7 +75,10 @@ jobs:
   plan:
     needs: [nix, rust]
     # PUBLISH_IMAGE is a repository variable kill switch: publishing is off until it is "true".
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUBLISH_IMAGE == 'true'
+    # A manual run on main publishes too, which re-checks published tags without a new commit.
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && vars.PUBLISH_IMAGE == 'true'
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.plan.outputs.image }}
