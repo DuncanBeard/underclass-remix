@@ -15,6 +15,9 @@ truth, and the package, NixOS module, tests, and container image all evaluate it
 | Patch | Adds |
 |---|---|
 | `0001-system-one-surface.patch` | Copilot's classifier ("decision") models, such as `microsoft-decision-1`, served from the pooled Copilot accounts at `POST /v1/systemone` and a root `POST /systemone` alias |
+| `0002-copilot-auto-mode.patch` | Copilot's **auto** model: `"model": "auto"` resolves through Copilot's model-session API to the model Copilot selects, at the session's discount. Model choice follows the Copilot CLI and session handling follows VS Code |
+
+System One (0001):
 
 - Only Copilot accounts serve these routes. Each call goes upstream to `/v1/systemone` with the
   account's credential, and classifier calls don't pin to an account.
@@ -26,6 +29,29 @@ truth, and the package, NixOS module, tests, and container image all evaluate it
 
 The wire protocol, the probes behind these choices, and a live run against Copilot are in
 [docs/system-one.md](docs/system-one.md).
+
+Auto mode (0002):
+
+- `/v1/models` lists `auto` when Copilot grants the account an auto-mode session. Only Copilot
+  serves it, on `/v1/responses` and `/v1/chat/completions`.
+- **Model.** The model is Copilot's pick (`selected_model`), as the Copilot CLI uses it, and a
+  conversation keeps it while its session offers it. Copilot's model list overrides the pick only
+  when it says the pick can't serve the request (the endpoint, or an image). Usage rows record the
+  model that answered.
+- **Sessions.** Each account and conversation (prompt cache key or `session-id`) gets its own
+  session, handled as VS Code does:
+  - a reserve session answers each new conversation;
+  - sessions in use are refreshed in the background before they expire;
+  - concurrent requests in one conversation share one session.
+- **Latency.** Live, `auto` added 5 ms median to a new conversation, against 193 ms when the
+  session was fetched inline.
+- **Failures.** If Copilot refuses an account a session, only `auto` is cooled on the account. A
+  session token Copilot stops honouring is replaced on the retry, without marking the account
+  `auth_error`.
+
+The protocol, how the CLI and VS Code differ, the live probes, and open points are in
+[docs/copilot-auto.md](docs/copilot-auto.md). The measurements behind the combination are in
+[docs/copilot-auto-comparison.md](docs/copilot-auto-comparison.md).
 
 ## Use it
 
@@ -82,6 +108,12 @@ bearer token. pi 1.6.0's own System One transport works this way. pi's built-in
 `github-copilot/microsoft-decision-1` entry calls `{baseUrl}/systemone`, which Copilot itself
 answers with 404, so routing pi through underclass also works around that.
 
+Any OpenAI-compatible client can ask for `"model": "auto"` on `/v1/responses` or
+`/v1/chat/completions`. Copilot decides which model serves it, and the response's `model` field
+names that model. Copilot's pick may serve only one of the two endpoints for underclass's
+credential: live, `mai-code-2-flash` answered `/v1/responses`, while `/v1/chat/completions` got
+Copilot's 400 `no_available_model_endpoints`.
+
 ## How it works
 
 ```
@@ -90,6 +122,7 @@ nix/overlay.nix                   pkgs.underclass = upstream + patches   <- the 
 third_party/underclass/
   default.nix                     overrideAttrs: every *.patch in name order, version, image tag
   0001-system-one-surface.patch
+  0002-copilot-auto-mode.patch
 nix/docker.nix                    vendored copy of upstream's image function (see below)
 nix/publish.json                  image name and patch revision
 nix/tests/system_one_probe.py     black-box System One probe: the real binary against a mock Copilot
@@ -198,7 +231,7 @@ in `.patch-work/underclass` and run `git am --continue` there. Then run
 
 ## Upstreaming
 
-The System One change is meant for upstream. When upstream merges it, delete the patch; when
+Both changes are meant for upstream. When upstream merges one, delete its patch. When
 upstream exports `lib.mkDockerImage`, delete `nix/docker.nix`. This repository then only builds and
 publishes images.
 

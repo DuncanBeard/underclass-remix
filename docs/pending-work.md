@@ -24,8 +24,9 @@ registry, not GHCR. The repository is private, so the plan job builds amd64 only
 Next:
 
 1. Decide the repository visibility with the owner first. Public gets the free arm64 runners,
-   unauthenticated pulls, and unmetered Actions. Review `docs/system-one.md` before making the
-   repository public: it records probes of Copilot endpoints made from an enterprise seat.
+   unauthenticated pulls, and unmetered Actions. Before making the repository public, review
+   `docs/system-one.md`, `docs/copilot-auto.md`, and `docs/copilot-auto-comparison.md`. They record
+   probes of Copilot endpoints made with personal and enterprise-seat credentials.
 2. Run `gh variable set PUBLISH_IMAGE -b true`, then `gh workflow run ci.yml`.
 3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.2` and `:latest` exist, and that
    the package is linked to this repository. If it is not linked, link it in the package settings.
@@ -117,3 +118,22 @@ These are recorded in the upstream branch's ADR. Act on them when the evidence a
   classifier rate limit is shared with chat is unknown.
 - **Another surface.** Copilot also lists `gpt-6-luna-decisions` on `/v1/decisions`, the OpenAI
   Decisions API. Serving it would be another surface, with its own wire format.
+
+## 7. Copilot auto mode (patch 0002)
+
+State: `0002-copilot-auto-mode.patch` serves `"model": "auto"` through Copilot's model-session
+API. The live runs on 2026-12-01 used the GitHub CLI's OAuth token with underclass's headers, not a
+token from underclass's own device flow. With that token, Copilot's pick answered `/v1/responses`
+but returned 400 `no_available_model_endpoints` on `/v1/chat/completions`, the same as asking for
+the model directly. `docs/copilot-auto.md` lists the other open points.
+
+Next:
+
+1. Add a Copilot account through underclass's device flow, then repeat the live checks in
+   `docs/copilot-auto.md` on both endpoints.
+2. Add `auto` assertions to the Nix probe, and keep its negative control. Stock upstream routes
+   `auto` to Codex, so the assertions must fail on `underclass-unpatched`.
+3. Upstream the change to ghuntley/underclass, with an ADR, after the System One change (item 3).
+
+Done when: `auto` is verified on an account onboarded through underclass, the probe covers it, and
+upstream carries the change.
