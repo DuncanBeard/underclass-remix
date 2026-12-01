@@ -12,8 +12,9 @@ AGENTS.md).
   filesystem builds faster.
 - On the development machine the Nix daemon does not advertise `kvm`, so
   `checks.<system>.underclass-vm` runs only in CI. The other checks run locally.
-- From Git Bash, call WSL as `wsl -e bash -lc '...'` with `MSYS_NO_PATHCONV=1`. Plain `wsl -- ...`
-  expands `$variables` in the outer shell, and Git Bash rewrites `/paths`.
+- From Git Bash, call WSL as `wsl -d Ubuntu -e bash -lc '...'` with `MSYS_NO_PATHCONV=1`. On the
+  development machine only the `Ubuntu` distro has Nix; the default distro, `Ubuntu-24.04`, has
+  none. Plain `wsl -- ...` expands `$variables` in the outer shell, and Git Bash rewrites `/paths`.
 
 ## 1. First image publish
 
@@ -27,7 +28,7 @@ Next:
    unauthenticated pulls, and unmetered Actions. Review `docs/system-one.md` before making the
    repository public: it records probes of Copilot endpoints made from an enterprise seat.
 2. Run `gh variable set PUBLISH_IMAGE -b true`, then `gh workflow run ci.yml`.
-3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.1` and `:latest` exist, and that
+3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.3` and `:latest` exist, and that
    the package is linked to this repository. If it is not linked, link it in the package settings.
 4. Re-run the workflow. The push step must report "already published with this image".
 
@@ -53,7 +54,10 @@ Done when: a bump PR opens with its probe status in the body, and `ci.yml` runs 
 State: the change is on branch `copilot-systemone` in a local clone of ghuntley/underclass,
 commits `856941c`, `8c6bea4`, and `b072b46` on top of `d7a0ccf`. That branch carries the code, the
 tests, ADR 0028, the README and AGENTS.md lines, and `docs/research/copilot-systemone.md`. It is not
-on GitHub yet. This repository's patch is the code-and-tests subset of that branch.
+on GitHub yet. The branch lacks two later changes to this repository's patch (revision 3): the
+Codex reset surface gate (`93936ac`) and the token-rejection classification (`b872d94`). Port both,
+with their tests and contracts, to the branch and its ADR before opening the PR. The patch is then
+again the code-and-tests subset of the branch.
 
 Conflicts to resolve before opening the PR:
 
@@ -118,26 +122,6 @@ These are recorded in the upstream branch's ADR. Act on them when the evidence a
   classifier rate limit is shared with chat is unknown.
 - **Another surface.** Copilot also lists `gpt-6-luna-decisions` on `/v1/decisions`, the OpenAI
   Decisions API. Serving it would be another surface, with its own wire format.
-
-## 7. Review findings on the System One patch
-
-State: an independent review on 2026-12-01 at `f8a9417` found no blocker. From a fresh clone,
-`checks.underclass`, `system-one` (re-run with `--rebuild`: all probe assertions pass and stock
-upstream fails), and `image-package` pass. The committed patches equal a fresh export, and
-upstream's `cargo fmt --check` and `cargo test --locked` pass on the patched tree with no warnings.
-The VM test was not run (no KVM locally). These findings remain, most important first. Each is
-a change to `0001-system-one-surface.patch` (bump `revision`) or a decision to record here.
-
-- **A refused account answers with a misleading 429.** When every System One account has the model
-  cooled after a refusal, the client gets 429 "all subscriptions for this model are out of quota;
-  retry when the pool resets" for the Copilot cooldown (`copilot_cooldown_secs`, 30 minutes by
-  default), not the upstream's 401/403.
-  - Next: decide whether to keep it, since it is consistent with a model-scoped cooldown, or to
-    return the last upstream refusal when every attempt was refused rather than out of quota. If
-    it changes, update `e2e_systemone_refusal_keeps_account_serving_chat`, which asserts the 429.
-
-Done when: each finding is fixed in the patch (with its test and contract) or has a recorded
-decision, and this item is deleted.
 
 ## 8. Copilot quota snapshots (patch 0002)
 

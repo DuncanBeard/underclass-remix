@@ -169,6 +169,15 @@ an org policy that disables preview models).
    not-entitled refusal is unknown. The exception is `unauthorized: token authentication failed`,
    which Copilot returns for a bad token on chat and System One alike. That body marks the account
    `auth_error` on System One as it does on chat.
+7. When Copilot refuses the classifier on every System One account, the client gets the pool's
+   `429` `quota_exhausted`, not Copilot's 401 or 403. The request that met the refusal gets it,
+   and so does every request until the model cooldown ends. `Retry-After` is set to that end
+   (`copilot_cooldown_secs`, 30 minutes by default). The patch keeps the 429. Requests during the
+   cooldown never reach Copilot, so they have no refusal to relay, and relaying it on one request
+   only would give one pool state two error shapes. `Retry-After` is when the pool next asks
+   Copilot, and upstream answers Anthropic's model-scoped cooldown the same way. The operator still
+   sees the refusal. Its usage row keeps Copilot's status, and the server logs `model_cooling` with
+   the account label.
 
 ## Live verification (2026-11-30, commit 8c6bea4)
 
