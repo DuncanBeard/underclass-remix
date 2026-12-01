@@ -134,7 +134,17 @@ an org policy that disables preview models).
   body byte for byte. underclass's `serde_json` has no `preserve_order`, so re-serializing sorts
   object keys.
 - `"stream": true` is ignored: the response is still a single JSON body.
-- Image `assets` on the text-only model are accepted and apparently ignored (`200`).
+- **Images are read.** Image `assets` on the text-only model are accepted (`200`) and change the
+  answers. On 2026-12-01 a 16×16 red PNG moved a "red square?" `noul` from 0.004 to 0.309 and
+  `input_tokens` from 81 to 94.
+- **Image headers change nothing.** underclass adds `Copilot-Vision-Request: true` to every Copilot
+  request whose body has an `image`-typed object, and System One `assets` entries are such objects.
+  underclass also drops client headers, so pi's `TypeSafe-Danger-Zone-Images: true` never reaches
+  Copilot. On 2026-12-01 one image request went out with the vision header, with pi's header, with
+  both, and with neither. All four got the same status, answers, and usage, and the quota snapshot
+  did not move. The snapshot reports `rem` as a percentage with one decimal of 1,000,000 premium
+  interactions, so it cannot show a single request. These calls used pi's VS Code token and editor
+  headers, not underclass's opencode token.
 - **Quota.** With `X-GitHub-Api-Version` set, responses carry `x-quota-snapshot-*` headers.
   `premium_interactions` `totRem` did not change across about 10 classifier calls, so on this plan
   classifier calls do not consume premium requests.

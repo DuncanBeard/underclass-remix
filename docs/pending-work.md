@@ -144,15 +144,6 @@ a change to `0001-system-one-surface.patch` (bump `revision`) or a decision to r
     already Codex-specific, so the proxy still names no backend (`backend-agnostic-core`). This
     narrows `reset-only-on-live-codex-outage`, it does not break it. Add a test where a System One
     request with a fully cooling Codex pool redeems nothing.
-- **System One image requests get `Copilot-Vision-Request: true`.** `copilot::body_has_image`
-  matches any object typed `image`, which is the shape of a System One `assets` entry. That is what
-  the `copilot-vision-header` contract says, but Phase 0 never sent the vision header to
-  `/v1/systemone` (its image probe sent `TypeSafe-Danger-Zone-Images`), and both decision models
-  are text-only.
-  - Next: one live call to `/v1/systemone` with an image asset and the vision header. If Copilot
-    rejects it or bills differently, skip the header on System One endpoints and add that
-    condition to `copilot-vision-header`. Otherwise record in `docs/system-one.md` that it is
-    harmless.
 - **The negative control proves only the probe's first assertion.** The probe stops at its first
   failure, and stock upstream fails the first one (`/v1/systemone` answers 404, not 401). So the
   control never shows that the body, stream, catalog, or accounting assertions can fail.
