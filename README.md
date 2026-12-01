@@ -16,6 +16,7 @@ truth, and the package, NixOS module, tests, and container image all evaluate it
 |---|---|
 | `0001-system-one-surface.patch` | Copilot's classifier ("decision") models, such as `microsoft-decision-1`, served from the pooled Copilot accounts at `POST /v1/systemone` and a root `POST /systemone` alias |
 | `0002-copilot-auto-mode.patch` | Copilot's **auto** model: `"model": "auto"` resolves through Copilot's model-session API to the model Copilot selects, at the session's discount. Model choice follows the Copilot CLI and session handling follows VS Code |
+| `0003-copilot-quota-snapshots.patch` | Copilot's quota, read from the `x-quota-snapshot-*` headers on its responses: shown in utop and the web UI, kept as a history for `underclass stats quota`, and used to stop sending an account its metered models once its premium entitlement is used up |
 
 System One (0001):
 
@@ -55,6 +56,24 @@ Auto mode (0002):
 The protocol, how the CLI and VS Code differ, the live probes, and open points are in
 [docs/copilot-auto.md](docs/copilot-auto.md). The measurements behind the combination are in
 [docs/copilot-auto-comparison.md](docs/copilot-auto-comparison.md).
+
+Copilot quota (0003):
+
+- Every successful Copilot response carries the account's quota for the current calendar month.
+  utop shows it as `premium 88.9% · resets 4d`, with how long ago it was seen once that is more
+  than 15 minutes, and the web UI shows the premium percent.
+- Each change is stored in the `quota_snapshots` table, without duplicates, and pruned with the
+  other stats (`stats_retention_days`). `underclass stats quota [--since 30d] [--json]` and
+  `GET /admin/api/quota` report the latest value, the series, the burn per day, and a projected
+  exhaustion for each account.
+- When an account's premium entitlement is used up and Copilot does not permit overage, its
+  metered models are cooled on that account until the reset. Its zero-price models, such as
+  `gpt-4.1`, keep serving. Set `copilot_overage = "avoid"` in `config.toml`, or
+  `UNDERCLASS_COPILOT_OVERAGE=avoid`, to cool them whenever the entitlement is used up, even when
+  overage is permitted. The default is `allow`. `underclass serve` refuses to start with any
+  other value.
+
+The evidence and design are in [docs/copilot-quota.md](docs/copilot-quota.md).
 
 ## Use it
 
@@ -126,10 +145,13 @@ third_party/underclass/
   default.nix                     overrideAttrs: every *.patch in name order, version, image tag
   0001-system-one-surface.patch
   0002-copilot-auto-mode.patch
+  0003-copilot-quota-snapshots.patch
 nix/docker.nix                    vendored copy of upstream's image function (see below)
 nix/publish.json                  image name and patch revision
 nix/tests/system_one_probe.py     black-box System One probe: the real binary against a mock Copilot
 nix/tests/system-one.nix          the probe on the patched build, then required to FAIL on stock upstream
+nix/tests/quota_snapshots_probe.py  black-box quota probe: observation, history, cooling, stats quota
+nix/tests/quota-snapshots.nix     the quota probe on the patched build, then required to FAIL on stock
 nix/tests/image-package.nix       the image runs the patched package, not upstream's
 tests/container-smoke.sh          the image under a real Docker daemon
 scripts/refresh-patches.sh        re-apply the patch stack onto upstream and export it back
@@ -169,8 +191,8 @@ nix build .#dockerImage && docker load < result && bash tests/container-smoke.sh
 scripts/refresh-patches.sh && (cd .patch-work/underclass && nix develop --no-pure-eval -c cargo test --locked)
 ```
 
-- `nix flake check` builds the patched package, runs the System One probe, checks the image, and
-  runs upstream's own NixOS service test on the remix module. The VM test needs KVM.
+- `nix flake check` builds the patched package, runs the System One and quota probes, checks the
+  image, and runs upstream's own NixOS service test on the remix module. The VM test needs KVM.
 - The System One probe runs the real binary against a mock Copilot. All checks must pass on the
   patched build:
   - Patch checks: proxy-key enforcement; for both routes, HTTP 200, relayed answers, the exact
@@ -180,6 +202,15 @@ scripts/refresh-patches.sh && (cd .patch-work/underclass && nix develop --no-pur
 
   The probe then runs with `--stock` on unpatched upstream. Each patch check must fail, and each
   guard must pass.
+- The quota probe works the same way. Its patch checks are:
+  - `/admin/api/monitor` shows the parsed premium quota;
+  - identical responses write one `quota_snapshots` row per metric, and still one after a
+    restart;
+  - `stats quota --json` matches `/admin/api/quota`;
+  - a used-up entitlement without overage cools the metered model and keeps the free one serving.
+
+  Its guard is that no credential reaches the server log. With `--stock`, each patch check must
+  fail for its own expected reason.
 - The container smoke test checks:
   - the uid, the volume, and the minted keys;
   - that `/v1/systemone` and `/systemone` exist (stock underclass answers 404);

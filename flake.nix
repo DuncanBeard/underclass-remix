@@ -1,5 +1,5 @@
 {
-  description = "underclass remixed: ghuntley/underclass plus local patches (Copilot System One, auto mode) as a package, NixOS module, and OCI image";
+  description = "underclass remixed: ghuntley/underclass plus local patches (Copilot System One, auto mode, quota snapshots) as a package, NixOS module, and OCI image";
 
   inputs = {
     underclass.url = "github:ghuntley/underclass";
@@ -89,6 +89,7 @@
       checks = forAllSystems (pkgs: {
         underclass = pkgs.underclass;
         system-one = import ./nix/tests/system-one.nix { inherit pkgs; };
+        quota-snapshots = import ./nix/tests/quota-snapshots.nix { inherit pkgs; };
         image-package = import ./nix/tests/image-package.nix {
           inherit pkgs;
           image = self.packages.${system pkgs}.dockerImage;
