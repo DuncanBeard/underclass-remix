@@ -133,17 +133,6 @@ upstream's `cargo fmt --check` and `cargo test --locked` pass on the patched tre
 The VM test was not run (no KVM locally). These findings remain, most important first. Each is
 a change to `0001-system-one-surface.patch` (bump `revision`) or a decision to record here.
 
-- **A classifier call can redeem a banked Codex reset.** `proxy::run` calls
-  `ResetManager::maybe_reset` at the start of every request and again when selection saturates,
-  whatever the surface. `auto_codex_resets` defaults to `true`, so when every Codex account is
-  cooling, a `/v1/systemone` call redeems a Codex credit that cannot serve it. `/v1/messages`
-  already does the same upstream; the patch adds a frequent caller (a router classifies once per
-  turn).
-  - Next: pass the request surface to `maybe_reset` and return early unless a Codex account
-    serves that surface (`PoolCore::serves_surface`). The check lives in `resets.rs`, which is
-    already Codex-specific, so the proxy still names no backend (`backend-agnostic-core`). This
-    narrows `reset-only-on-live-codex-outage`, it does not break it. Add a test where a System One
-    request with a fully cooling Codex pool redeems nothing.
 - **The negative control proves only the probe's first assertion.** The probe stops at its first
   failure, and stock upstream fails the first one (`/v1/systemone` answers 404, not 401). So the
   control never shows that the body, stream, catalog, or accounting assertions can fail.

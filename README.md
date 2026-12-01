@@ -23,6 +23,8 @@ truth, and the package, NixOS module, tests, and container image all evaluate it
 - If Copilot refuses an account the classifier, only that model is cooled on the account; the
   account keeps serving chat.
 - Calls are accounted like any other: tokens, outcome, error code.
+- A System One or `/v1/messages` request never redeems a banked Codex reset, because Codex cannot
+  serve it. Upstream redeems one for any request while every Codex account is cooling.
 
 The wire protocol, the probes behind these choices, and a live run against Copilot are in
 [docs/system-one.md](docs/system-one.md).

@@ -18,16 +18,21 @@ classify_endpoint lets a backend classify an error by the endpoint that
 returned it. Copilot maps a System One 401/403 to a model-scoped cooldown, so
 an account refused the classifier stays healthy and keeps serving chat; the
 failover-bounded-by-accounts contract now routes a second 401/403 through it.
+
+maybe_reset takes the request surface and redeems a banked Codex reset only
+for a surface Codex serves, so a System One or Anthropic request never spends
+a Codex credit that cannot serve it.
 ---
  src/claude.rs       |   4 +-
  src/copilot.rs      |  92 +++++++++++++++++++++-
  src/main.rs         |  10 ++-
  src/models.rs       |   3 +
  src/provider.rs     |  21 ++++-
- src/proxy.rs        |  72 +++++++++++++++---
+ src/proxy.rs        |  96 +++++++++++++++++++----
+ src/resets.rs       |  76 ++++++++++++------
  tests/e2e.rs        | 182 +++++++++++++++++++++++++++++++++++++++++++-
  tests/properties.rs |  73 ++++++++++++++----
- 8 files changed, 417 insertions(+), 40 deletions(-)
+ 9 files changed, 489 insertions(+), 68 deletions(-)
 
 diff --git a/src/claude.rs b/src/claude.rs
 index c755492..fe8644b 100644
@@ -263,7 +268,7 @@ index 528baf0..b96b202 100644
  
  pub type BackendMap = std::collections::HashMap<BackendId, std::sync::Arc<dyn Backend>>;
 diff --git a/src/proxy.rs b/src/proxy.rs
-index b3844a1..66aa381 100644
+index b3844a1..b4ada0a 100644
 --- a/src/proxy.rs
 +++ b/src/proxy.rs
 @@ -221,8 +221,12 @@ pub fn extract_sticky_key(body: &Value, session_header: Option<&str>) -> Option<
@@ -307,7 +312,7 @@ index b3844a1..66aa381 100644
      };
      let client_headers = req.headers().clone();
      let session_header = client_headers
-@@ -446,6 +462,8 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+@@ -446,11 +462,19 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
      let sticky = match surface {
          Surface::Anthropic => crate::claude::sticky_key(&client_headers, &body),
          Surface::OpenAI => extract_sticky_key(&body, session_header.as_deref()),
@@ -316,7 +321,34 @@ index b3844a1..66aa381 100644
      };
  
      state
-@@ -557,6 +575,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+         .resets
+-        .maybe_reset(&state.pool, &state.store, &state.tokens, &request_id)
++        .maybe_reset(
++            &state.pool,
++            &state.store,
++            &state.tokens,
++            surface,
++            &request_id,
++        )
+         .await;
+ 
+     let total_accounts = state.pool.lock().unwrap().accounts.len().max(1);
+@@ -490,7 +514,13 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+             // usage fetches, during which cooling deadlines may pass even if nothing was redeemed.
+             state
+                 .resets
+-                .maybe_reset(&state.pool, &state.store, &state.tokens, &request_id)
++                .maybe_reset(
++                    &state.pool,
++                    &state.store,
++                    &state.tokens,
++                    surface,
++                    &request_id,
++                )
+                 .await;
+             selection = state.pool.lock().unwrap().select_excluding(
+                 now_ms(),
+@@ -557,6 +587,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
              &request_id,
              &endpoint,
              &target,
@@ -324,7 +356,22 @@ index b3844a1..66aa381 100644
              &model,
              sticky.as_deref(),
              &selection,
-@@ -624,13 +643,17 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+@@ -584,7 +615,13 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+                     reset_after_quota = true;
+                     if state
+                         .resets
+-                        .maybe_reset(&state.pool, &state.store, &state.tokens, &request_id)
++                        .maybe_reset(
++                            &state.pool,
++                            &state.store,
++                            &state.tokens,
++                            surface,
++                            &request_id,
++                        )
+                         .await
+                     {
+                         max_attempts += 1;
+@@ -624,13 +661,17 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
  /// the next account tried. Upstream error bodies MUST be preserved and
  /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
  /// was ever received). An upstream 401 or 403 MUST trigger exactly one forced token refresh and one
@@ -344,7 +391,7 @@ index b3844a1..66aa381 100644
      model: &str,
      sticky: Option<&str>,
      selection: &Selection,
-@@ -715,8 +738,9 @@ async fn attempt_account(
+@@ -715,8 +756,9 @@ async fn attempt_account(
          .unwrap()
          .contains(&selection.backend)
          && backend.auto_stream_usage(endpoint, &mut outbound_body);
@@ -356,7 +403,7 @@ index b3844a1..66aa381 100644
          body_bytes.to_vec()
      } else {
          backend.prepare_body(&mut outbound_body);
-@@ -903,7 +927,13 @@ async fn attempt_account(
+@@ -903,7 +945,13 @@ async fn attempt_account(
                  record.error_code.clone(),
              ));
          }
@@ -371,7 +418,7 @@ index b3844a1..66aa381 100644
          if let Outcome::ModelQuotaExhausted { until_ms } = outcome {
              state
                  .pool
-@@ -986,7 +1016,7 @@ async fn attempt_account(
+@@ -986,7 +1034,7 @@ async fn attempt_account(
              .cloned()
              .unwrap_or(http::HeaderValue::from_static("application/json"));
          let status_code = status;
@@ -380,7 +427,7 @@ index b3844a1..66aa381 100644
          let mut stream = response.bytes_stream();
          let mut finish = UsageFinish {
              store: state.store.clone(),
-@@ -1319,11 +1349,31 @@ mod tests {
+@@ -1319,11 +1367,31 @@ mod tests {
      #[test]
      fn stream_request_overrides_incorrect_json_content_type() {
          let body = json!({"stream": true});
@@ -415,6 +462,164 @@ index b3844a1..66aa381 100644
 -        assert!(!usage_is_stream(&json!({}), b"application/json"));
      }
  }
+diff --git a/src/resets.rs b/src/resets.rs
+index 28a78a0..bb89487 100644
+--- a/src/resets.rs
++++ b/src/resets.rs
+@@ -1,6 +1,6 @@
+ //! Codex usage snapshots and banked reset redemption.
+ use crate::logging;
+-use crate::models::{Account, AccountStatus, BackendId, now_ms};
++use crate::models::{Account, AccountStatus, BackendId, Surface, now_ms};
+ use crate::pool::PoolCore;
+ use crate::store::Store;
+ use crate::tokens::TokenManager;
+@@ -172,9 +172,12 @@ pub fn blocked_cooling_deadline(status: AccountStatus, current: i64, recovery: i
+     }
+ }
+ 
+-/// Cheap pre-check so requests do not queue on the reset lock while a Codex account can serve.
+-fn codex_pool_blocked(pool: &Arc<Mutex<PoolCore>>, now: i64) -> bool {
++/// Cheap pre-check before queuing on the reset lock for a request Codex could serve.
++fn codex_pool_blocked(pool: &Arc<Mutex<PoolCore>>, surface: Surface, now: i64) -> bool {
+     let mut core = pool.lock().unwrap();
++    if !core.serves_surface(BackendId::Codex, surface) {
++        return false;
++    }
+     core.sweep(now);
+     let mut codex = core
+         .accounts
+@@ -438,16 +441,18 @@ impl ResetManager {
+     }
+ 
+     /// @cc [owner:ghuntley,label:pool] reset-only-on-live-codex-outage
+-    /// Redemption MUST occur only for a live request when no enabled Codex account is healthy,
+-    /// and MUST consume at most one credit per attempt across the entire Codex pool.
++    /// Redemption MUST occur only for a live request on a surface Codex serves when no enabled
++    /// Codex account is healthy, and MUST consume at most one credit per attempt across the
++    /// entire Codex pool.
+     pub async fn maybe_reset(
+         &self,
+         pool: &Arc<Mutex<PoolCore>>,
+         store: &Store,
+         tokens: &TokenManager,
++        surface: Surface,
+         request_id: &str,
+     ) -> bool {
+-        if !self.enabled || !codex_pool_blocked(pool, now_ms()) {
++        if !self.enabled || !codex_pool_blocked(pool, surface, now_ms()) {
+             return false;
+         }
+         let _guard = self.lock.lock().await;
+@@ -806,21 +811,14 @@ fn expiry_ms(value: Option<&str>) -> Option<i64> {
+ #[cfg(test)]
+ mod tests {
+     /// The surfaces the reset tests route over.
+-    fn test_surfaces()
+-    -> std::collections::HashMap<crate::models::BackendId, Vec<crate::models::Surface>> {
+-        std::collections::HashMap::from([
+-            (
+-                crate::models::BackendId::Codex,
+-                vec![crate::models::Surface::OpenAI],
+-            ),
++    fn test_surfaces() -> HashMap<BackendId, Vec<Surface>> {
++        HashMap::from([
++            (BackendId::Codex, vec![Surface::OpenAI]),
+             (
+-                crate::models::BackendId::Copilot,
+-                vec![crate::models::Surface::OpenAI],
+-            ),
+-            (
+-                crate::models::BackendId::Claude,
+-                vec![crate::models::Surface::Anthropic],
++                BackendId::Copilot,
++                vec![Surface::OpenAI, Surface::SystemOne],
+             ),
++            (BackendId::Claude, vec![Surface::Anthropic]),
+         ])
+     }
+ 
+@@ -1135,6 +1133,34 @@ mod tests {
+         server.abort();
+     }
+ 
++    #[tokio::test]
++    async fn only_codex_surface_requests_redeem_a_reset() {
++        let mock = Arc::new(MockState::default());
++        mock.has_credit.store(true, Ordering::SeqCst);
++        let (base, server) = mock_server(mock.clone()).await;
++        let store = Arc::new(Store::in_memory().unwrap());
++        store.upsert_account(&cooling_account("account-1"));
++        let pool = Arc::new(Mutex::new(PoolCore::new(&store, test_surfaces())));
++        let client = reqwest::Client::new();
++        let tokens = TokenManager::new(store.clone(), client.clone());
++        let manager = ResetManager::new(client, base, true);
++
++        for surface in [Surface::SystemOne, Surface::Anthropic] {
++            let readmitted = manager
++                .maybe_reset(&pool, &store, &tokens, surface, "non-codex-request")
++                .await;
++            assert_eq!(mock.consumes.load(Ordering::SeqCst), 0, "{surface:?}");
++            assert!(!readmitted, "{surface:?}");
++        }
++        assert!(
++            manager
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "openai-request")
++                .await
++        );
++        assert_eq!(mock.consumes.load(Ordering::SeqCst), 1);
++        server.abort();
++    }
++
+     #[tokio::test]
+     async fn concurrent_outage_requests_redeem_once_and_readmit() {
+         let mock = Arc::new(MockState::default());
+@@ -1173,8 +1199,8 @@ mod tests {
+         let tokens = TokenManager::new(store.clone(), client.clone());
+         let manager = ResetManager::new(client, base.clone(), true);
+         let (first, second) = tokio::join!(
+-            manager.maybe_reset(&pool, &store, &tokens, "request-1"),
+-            manager.maybe_reset(&pool, &store, &tokens, "request-2")
++            manager.maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "request-1"),
++            manager.maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "request-2")
+         );
+         assert!(first || second);
+         assert_eq!(mock.consumes.load(Ordering::SeqCst), 1);
+@@ -1185,7 +1211,7 @@ mod tests {
+         assert!(store.reset_attempt("account-1").is_none());
+         assert!(
+             !manager
+-                .maybe_reset(&pool, &store, &tokens, "healthy-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "healthy-request")
+                 .await
+         );
+ 
+@@ -1202,14 +1228,14 @@ mod tests {
+         let failed = ResetManager::new(reqwest::Client::new(), base.clone(), true);
+         assert!(
+             !failed
+-                .maybe_reset(&pool, &store, &tokens, "failed-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "failed-request")
+                 .await
+         );
+         assert!(store.reset_attempt("account-1").is_some());
+         let restarted = ResetManager::new(reqwest::Client::new(), base.clone(), true);
+         assert!(
+             restarted
+-                .maybe_reset(&pool, &store, &tokens, "retry-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "retry-request")
+                 .await
+         );
+         {
+@@ -1233,7 +1259,7 @@ mod tests {
+         let no_credit = ResetManager::new(reqwest::Client::new(), base, true);
+         assert!(
+             !no_credit
+-                .maybe_reset(&pool, &store, &tokens, "no-credit-request")
++                .maybe_reset(&pool, &store, &tokens, Surface::OpenAI, "no-credit-request")
+                 .await
+         );
+         assert_eq!(mock.consumes.load(Ordering::SeqCst), 3);
 diff --git a/tests/e2e.rs b/tests/e2e.rs
 index 9acb59b..4fd872f 100644
 --- a/tests/e2e.rs
