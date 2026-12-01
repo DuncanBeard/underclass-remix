@@ -4,6 +4,9 @@ This repository builds ghuntley/underclass with local patches, as a Nix package,
 OCI image. It holds no upstream source: upstream is the `underclass` flake input, pinned in
 `flake.lock`. Read README.md before changing the build or CI.
 
+**Pending work** (unfinished tasks, their state, and when each is done): `docs/pending-work.md`.
+Read it before starting a task here.
+
 ## Changing underclass
 
 Upstream code changes only through `third_party/underclass/*.patch`, and those files are always
