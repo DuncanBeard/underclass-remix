@@ -79,14 +79,19 @@ README.md.
 - **Another surface.** Copilot also lists `gpt-6-luna-decisions` on `/v1/decisions`, the OpenAI
   Decisions API. Serving it would be another surface, with its own wire format.
 
-## 8. Copilot quota snapshots (patch 0002)
+## 8. Copilot quota snapshots (`0003-copilot-quota-snapshots.patch`)
 
-State: specified, not started. The spec is `docs/copilot-quota.md`: decisions already made (overage
-defaults to `allow`), the Phase 0 evidence, and eight ordered steps. Each step has its own
-completion criterion. It needs a live Copilot credential for step 1, approved by the owner through a
-device flow.
+State: in review on branch `copilot-quota-snapshots` since 2026-12-01. The patch covers steps 1 to
+7 of `docs/copilot-quota.md`, which also records the live evidence from step 1 and the owner's
+cooling-scope decision (cool metered models, not the account). Step 8 no longer applies, because
+upstream is read-only.
 
-Next: read `docs/copilot-quota.md` and start at its step 1.
+- Not verified: the VM test (no KVM locally), the web UI in a browser, and a live Copilot account
+  in the image.
+- Open for the owner: whether entitlement cooling should lift before `rst` (see the spec's
+  Decisions).
+
+Next: let CI run on the pull request, then merge it.
 
 Done when: the spec's own "Done when" holds. Then delete this item.
 
@@ -103,8 +108,7 @@ State: the patch serves `"model": "auto"` through Copilot's model-session API. T
 2026-12-01 used the GitHub CLI's OAuth token with underclass's headers, not a token from
 underclass's own device flow. With that token, Copilot's pick answered `/v1/responses` but returned
 400 `no_available_model_endpoints` on `/v1/chat/completions`, the same as asking for the model
-directly. `docs/copilot-auto.md` lists the other open points. Item 8 also plans its quota work as
-patch 0002. Whichever lands second takes the next number.
+directly. `docs/copilot-auto.md` lists the other open points.
 
 Next:
 
