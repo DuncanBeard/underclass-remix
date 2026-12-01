@@ -138,14 +138,15 @@ scripts/refresh-patches.sh && (cd .patch-work/underclass && nix develop --no-pur
 
 - `nix flake check` builds the patched package, runs the System One probe, checks the image, and
   runs upstream's own NixOS service test on the remix module. The VM test needs KVM.
-- The probe is a negative-controlled test. It runs the real binary against a mock Copilot and checks:
-  - routing to the Copilot account and the upstream path;
-  - the credential swap and the byte-for-byte body;
-  - stream handling, catalog filtering, and accounting;
-  - that no credential reaches the server log.
+- The System One probe runs the real binary against a mock Copilot. All checks must pass on the
+  patched build:
+  - Patch checks: proxy-key enforcement; for both routes, HTTP 200, relayed answers, the exact
+    upstream path, the pooled credential, and the byte-for-byte request body; a single JSON
+    response to `"stream": true`; and usage accounting.
+  - Guards: `/v1/models` lists chat models only, and no credential reaches the server log.
 
-  Then it runs the same probe on stock upstream, which **must fail**. Otherwise the assertions
-  would prove nothing.
+  The probe then runs with `--stock` on unpatched upstream. Each patch check must fail, and each
+  guard must pass.
 - The container smoke test checks:
   - the uid, the volume, and the minted keys;
   - that `/v1/systemone` and `/systemone` exist (stock underclass answers 404);

@@ -128,16 +128,6 @@ upstream's `cargo fmt --check` and `cargo test --locked` pass on the patched tre
 The VM test was not run (no KVM locally). These findings remain, most important first. Each is
 a change to `0001-system-one-surface.patch` (bump `revision`) or a decision to record here.
 
-- **The negative control proves only the probe's first assertion.** The probe stops at its first
-  failure, and stock upstream fails the first one (`/v1/systemone` answers 404, not 401). So the
-  control never shows that the body, stream, catalog, or accounting assertions can fail.
-  AGENTS.md's "keep each new assertion failing on `underclass-unpatched`" cannot be checked this
-  way. The Rust tests (`e2e_systemone_reaches_copilot_verbatim` and the unit tests in
-  `copilot.rs` and `proxy.rs`) do cover those behaviours.
-  - Next: either reword the AGENTS.md rule to what the control proves (the probe as a whole fails
-    on stock) and name the Rust test behind each later assertion, or make the probe report every
-    assertion and require each to fail on stock. Per-behaviour mutant builds would cost a Rust
-    build each.
 - **A refused account answers with a misleading 429.** When every System One account has the model
   cooled after a refusal, the client gets 429 "all subscriptions for this model are out of quota;
   retry when the pool resets" for the Copilot cooldown (`copilot_cooldown_secs`, 30 minutes by

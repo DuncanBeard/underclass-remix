@@ -28,8 +28,9 @@ patches differ from that export.
 - In `.patch-work/underclass`: `nix develop --no-pure-eval -c bash -c 'cargo fmt --check && cargo test --locked'`.
 - `bash tests/container-smoke.sh <image:tag>` after `docker load < $(nix build --print-out-paths .#dockerImage)`.
 
-A probe or smoke assertion is only useful if stock upstream fails it. Keep each new assertion
-failing on `underclass-unpatched`.
+The System One probe's `--stock` mode requires each patch check to fail on `underclass-unpatched`
+and each guard to pass. For container smoke tests, verify by hand that stock upstream fails each
+new assertion.
 
 ## Vendored image
 
