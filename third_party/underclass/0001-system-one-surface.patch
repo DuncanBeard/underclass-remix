@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Duncan Beard <duncanbeard@microsoft.com>
 Date: Mon, 30 Nov 2026 18:37:57 -0500
-Subject: [PATCH] Serve Copilot's System One classifiers on /v1/systemone
+Subject: [PATCH 1/2] Serve Copilot's System One classifiers on /v1/systemone
 
 A third request surface, SystemOne, routes POST /v1/systemone and a root
 /systemone alias to Copilot, the only backend that declares it. Decision

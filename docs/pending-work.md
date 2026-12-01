@@ -25,10 +25,11 @@ registry, not GHCR. The repository is private, so the plan job builds amd64 only
 Next:
 
 1. Decide the repository visibility with the owner first. Public gets the free arm64 runners,
-   unauthenticated pulls, and unmetered Actions. Review `docs/system-one.md` before making the
-   repository public: it records probes of Copilot endpoints made from an enterprise seat.
+   unauthenticated pulls, and unmetered Actions. Before making the repository public, review
+   `docs/system-one.md`, `docs/copilot-auto.md`, and `docs/copilot-auto-comparison.md`. They record
+   probes of Copilot endpoints made with personal and enterprise-seat credentials.
 2. Run `gh variable set PUBLISH_IMAGE -b true`, then `gh workflow run ci.yml`.
-3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.3` and `:latest` exist, and that
+3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.4` and `:latest` exist, and that
    the package is linked to this repository. If it is not linked, link it in the package settings.
 4. Re-run the workflow. The push step must report "already published with this image".
 
@@ -115,3 +116,37 @@ Tracked in https://github.com/DuncanBeard/underclass-remix/issues/2, which holds
 decision (fold the fix into patch 0001), and the acceptance criteria.
 
 Done when: issue #2 is closed. Then delete this item.
+
+## 10. Copilot auto mode (`0002-copilot-auto-mode.patch`)
+
+State: the patch serves `"model": "auto"` through Copilot's model-session API. The live runs on
+2026-12-01 used the GitHub CLI's OAuth token with underclass's headers, not a token from
+underclass's own device flow. With that token, Copilot's pick answered `/v1/responses` but returned
+400 `no_available_model_endpoints` on `/v1/chat/completions`, the same as asking for the model
+directly. `docs/copilot-auto.md` lists the other open points. Item 8 also plans its quota work as
+patch 0002. Whichever lands second takes the next number.
+
+Next:
+
+1. Add a Copilot account through underclass's device flow, then repeat the live checks in
+   `docs/copilot-auto.md` on both endpoints.
+2. Add `auto` assertions to the Nix probe, and keep its negative control. Stock upstream routes
+   `auto` to Codex, so the assertions must fail on `underclass-unpatched`.
+3. A Codex reset can be redeemed for an `auto` request. Patch 0001 now gives `maybe_reset` the
+   request's surface, but `auto` shares the OpenAI surface with Codex, so a saturated `auto` pool
+   with blocked Codex accounts still redeems a Codex reset that cannot serve `auto`. Check the
+   requested model as well.
+4. Left open by the 2026-12-01 comment pass (`/skill:no-comments`):
+   - A failed keep-hot renewal keeps the conversation and retries it every tick, while a failed
+     reserve renewal drops the reserve. Decide whether a conversation should be forgotten too:
+     a revoked or deleted account keeps posting back until its conversations are evicted.
+   - Nothing tests the `warm_up` call in `src/main.rs` (`refresh_copilot_catalogs_on_boot`).
+   - `third_party/underclass/default.nix` lists only 0001 in its patch index. Delete the index,
+     since the directory listing already is one.
+   - `scripts/compare-auto/*-variant.patch` were not swept. They record the measured builds.
+   - When item 9 (issue #2) lets a lone account retry after its token refresh,
+     `e2e_auto_session_rejected_by_copilot_is_replaced` no longer needs its `codex-second-attempt`
+     account. Drop it then.
+
+Done when: `auto` is verified on an account onboarded through underclass, the probe covers it,
+and the reset check covers `auto`.

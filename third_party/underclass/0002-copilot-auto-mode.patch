@@ -1,0 +1,4081 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Duncan Beard <duncan@duncanbeard.com>
+Date: Tue, 1 Dec 2026 07:59:11 -0500
+Subject: [PATCH 2/2] Resolve Copilot's auto model through its model-session
+ API
+
+Copilot serves no model called "auto". Its own clients (the Copilot CLI and
+VS Code) post {"auto_mode":{"model_hints":["auto"]}} to /models/session and
+send a model the session admits with the session token in
+Copilot-Session-Token, which Copilot bills at the session's discount.
+underclass now does this for a request whose model is "auto", combining the
+two clients.
+
+Model: Copilot's pick (selected_model, else the first available model), as
+the CLI reads it, kept for the conversation while the session still offers
+it. Copilot's model list (GET /models, kept an hour per account) overrides
+the pick only when it says the pick cannot serve the request: the client's
+endpoint is not among its supported_endpoints, or the request has an image
+and the model takes none. The first offered model that can serve is then
+sent. A model the list does not describe is left to Copilot.
+
+Sessions: one per account and conversation (the sticky key). A stale session
+is refreshed by posting its token back, as the CLI does (401 acquires a new
+one, 404 makes auto unavailable, anything else keeps the stale session until
+it expires), but in the background, as VS Code keeps its sessions hot. One
+reserve session per account answers the next new conversation and is
+refilled in the background; concurrent requests in one conversation share
+one fetch. At boot, CopilotBackend::warm_up fetches each account's reserve
+and model list.
+
+The Copilot catalog lists "auto" when Copilot grants the account a session,
+sized by the models that session admits. A new Backend::prepare_request hook
+runs after the headers are injected; usage rows, logs, and the request ring
+buffer record the resolved model, while model cooldowns stay on "auto". A
+failed model session cools only "auto" on the account (or is transient on a
+network failure or 5xx). Backend::request_rejected drops the conversation's
+session when Copilot rejects the credential, so the retry acquires a new
+session instead of resending one Copilot refused, and a request that read
+the session before the drop does not store it back.
+---
+ src/copilot.rs      |  921 +++++++++++++++++++++++++++++++-
+ src/copilot_auto.rs | 1232 +++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs          |    1 +
+ src/logging.rs      |   36 ++
+ src/main.rs         |   20 +-
+ src/provider.rs     |   45 ++
+ src/proxy.rs        |  149 +++++-
+ tests/e2e.rs        |  662 ++++++++++++++++++++++-
+ tests/properties.rs |  668 ++++++++++++++++++++++-
+ 9 files changed, 3703 insertions(+), 31 deletions(-)
+ create mode 100644 src/copilot_auto.rs
+
+diff --git a/src/copilot.rs b/src/copilot.rs
+index 3f3da28..17a9a66 100644
+--- a/src/copilot.rs
++++ b/src/copilot.rs
+@@ -1,12 +1,23 @@
++use crate::copilot_auto::{
++    self, AutoSession, Conversation, Conversations, Fallback, ListRead, ListedEndpoint, ModelLists,
++    ModelMeta, Plan, Reason, RenewalAccess, RequestNeeds, Reserve, Reserves, SessionFailure,
++    SessionKey,
++};
+ use crate::flows::{FlowRegistry, FlowState};
+ use crate::models::{Account, BackendId, ModelInfo, Surface, now_ms};
+-use crate::provider::Backend;
++use crate::provider::{Backend, PrepareError};
+ use crate::store::Store;
++use futures::future::BoxFuture;
+ use http::HeaderMap;
+ use reqwest::Client;
+ use serde::Deserialize;
+ use serde_json::Value;
+-use std::sync::Arc;
++use std::collections::HashMap;
++use std::hash::Hash;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, PoisonError};
++use std::time::Duration;
++use tokio::sync::OwnedMutexGuard;
+ 
+ pub const CLIENT_ID: &str = "Ov23li8tweQw6odWQebz";
+ pub const API_VERSION: &str = "2026-06-01";
+@@ -122,6 +133,11 @@ async fn poll_access_token(
+     }
+ }
+ 
++/// @cc [owner:ghuntley,label:pool] copilot-catalog-offers-auto
++/// `fetch_catalog` MUST list the `auto` alias only when Copilot grants the account an auto-mode
++/// session, sized by the listed models that session admits (`copilot_auto::with_auto_entry`). A
++/// failed session request MUST NOT fail the catalog fetch; the catalog is then returned without
++/// `auto`.
+ pub async fn fetch_catalog(
+     client: &Client,
+     account: &Account,
+@@ -140,7 +156,11 @@ pub async fn fetch_catalog(
+         return Err(AuthError::Status(resp.status().as_u16()));
+     }
+     let body: Value = resp.json().await?;
+-    Ok(parse_models_response(&body))
++    let models = parse_models_response(&body);
++    Ok(match request_session(client, account, token, None).await {
++        Ok(session) => copilot_auto::with_auto_entry(models, &session.available_models),
++        Err(_) => models,
++    })
+ }
+ 
+ /// @cc [owner:ghuntley,label:pool] copilot-catalog-usability-filters
+@@ -351,6 +371,81 @@ fn body_has_image(v: &Value) -> bool {
+ 
+ pub struct CopilotBackend {
+     pub cooldown_ms: i64,
++    auto: Arc<AutoState>,
++}
++
++struct AutoState {
++    conversations: Mutex<Conversations>,
++    reserves: Mutex<Reserves>,
++    meta: Mutex<ModelLists>,
++    gates: Gates<SessionKey>,
++    meta_gates: Gates<String>,
++    keep_hot_started: AtomicBool,
++    keep_hot_interval: Duration,
++}
++
++struct Gates<K> {
++    map: Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>,
++}
++
++struct Gate<'a, K: Eq + Hash> {
++    gates: &'a Gates<K>,
++    key: K,
++    held: Option<OwnedMutexGuard<()>>,
++}
++
++impl<K> Default for Gates<K> {
++    fn default() -> Self {
++        Self {
++            map: Mutex::new(HashMap::new()),
++        }
++    }
++}
++
++impl<K: Clone + Eq + Hash> Gates<K> {
++    /// @cc [owner:ghuntley,label:proxy] copilot-auto-gate-lifetime
++    /// While a `Gate` for a key is held, `enter` for that key MUST wait for it, and `enter` for any
++    /// other key MUST NOT. Once every `Gate` entered for a key has been dropped, whether it was held
++    /// or its wait was cancelled, the key MUST have no entry left.
++    async fn enter(&self, key: K) -> Gate<'_, K> {
++        let lock = self
++            .map
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .entry(key.clone())
++            .or_default()
++            .clone();
++        let mut gate = Gate {
++            gates: self,
++            key,
++            held: None,
++        };
++        gate.held = Some(lock.lock_owned().await);
++        gate
++    }
++}
++
++impl<K: Eq + Hash> Gate<'_, K> {
++    fn key(&self) -> &K {
++        &self.key
++    }
++}
++
++impl<K: Eq + Hash> Drop for Gate<'_, K> {
++    fn drop(&mut self) {
++        drop(self.held.take());
++        let mut map = self
++            .gates
++            .map
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        if map
++            .get(&self.key)
++            .is_some_and(|lock| Arc::strong_count(lock) == 1)
++        {
++            map.remove(&self.key);
++        }
++    }
+ }
+ 
+ /// Whether an endpoint is the System One classifier API: `/v1/systemone`, or the root
+@@ -365,7 +460,327 @@ fn is_token_auth_failure(body: &str) -> bool {
+     body.contains("token authentication failed")
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum SessionError {
++    Network,
++    Status(u16),
++    Malformed,
++}
++
++impl SessionError {
++    fn failure(self) -> SessionFailure {
++        match self {
++            Self::Status(status) => SessionFailure::from_status(Some(status)),
++            Self::Network | Self::Malformed => SessionFailure::Other,
++        }
++    }
++
++    /// @cc [owner:ghuntley,label:pool] copilot-auto-session-error-scope
++    /// A failed model session MUST fail only the `auto` model on the account: a network failure or
++    /// a 5xx MUST be `Transient`, and every other status, or a malformed session, MUST be
++    /// `ModelUnavailable`, never an account-wide credential failure.
++    fn prepare_error(self) -> PrepareError {
++        const UNAVAILABLE: &str = "Copilot auto mode is not available for this subscription";
++        const TRANSIENT: &str = "Copilot auto mode could not start a model session";
++        match self {
++            Self::Network => PrepareError::Transient { message: TRANSIENT },
++            Self::Status(status) if status >= 500 => PrepareError::Transient { message: TRANSIENT },
++            Self::Status(status) => PrepareError::ModelUnavailable {
++                status,
++                message: UNAVAILABLE,
++            },
++            Self::Malformed => PrepareError::ModelUnavailable {
++                status: 502,
++                message: UNAVAILABLE,
++            },
++        }
++    }
++}
++
++fn renewal_access(account: &Account, token: &str) -> RenewalAccess {
++    RenewalAccess {
++        api_base: api_base(account),
++        bearer: token.to_string().into(),
++    }
++}
++
++/// Asks Copilot for an auto-mode session: a new one, or a refresh of `current`, whose token is
++/// posted back without a body as the Copilot CLI does.
++async fn request_session(
++    client: &Client,
++    account: &Account,
++    token: &str,
++    current: Option<&str>,
++) -> Result<AutoSession, SessionError> {
++    request_session_at(client, &renewal_access(account, token), current).await
++}
++
++async fn request_session_at(
++    client: &Client,
++    access: &RenewalAccess,
++    current: Option<&str>,
++) -> Result<AutoSession, SessionError> {
++    let bearer = access.bearer.for_authorization();
++    let request = client
++        .post(format!("{}/models/session", access.api_base))
++        .header("Authorization", format!("Bearer {bearer}"))
++        .header("X-GitHub-Api-Version", API_VERSION)
++        .header("Accept", "application/json")
++        .header("User-Agent", USER_AGENT);
++    let request = match current {
++        Some(session) => request.header(copilot_auto::SESSION_TOKEN_HEADER, session),
++        None => request.json(&copilot_auto::acquire_body()),
++    };
++    let response = request.send().await.map_err(|_| SessionError::Network)?;
++    let status = response.status();
++    if !status.is_success() {
++        return Err(SessionError::Status(status.as_u16()));
++    }
++    let body: Value = response.json().await.map_err(|_| SessionError::Malformed)?;
++    copilot_auto::parse_session(&body).ok_or(SessionError::Malformed)
++}
++
++async fn fetch_model_meta(
++    client: &Client,
++    access: &RenewalAccess,
++) -> Result<Vec<ModelMeta>, SessionError> {
++    let bearer = access.bearer.for_authorization();
++    let response = client
++        .get(format!("{}/models", access.api_base))
++        .header("Authorization", format!("Bearer {bearer}"))
++        .header("X-GitHub-Api-Version", API_VERSION)
++        .header("Accept", "application/json")
++        .header("User-Agent", USER_AGENT)
++        .send()
++        .await
++        .map_err(|_| SessionError::Network)?;
++    if !response.status().is_success() {
++        return Err(SessionError::Status(response.status().as_u16()));
++    }
++    let body: Value = response.json().await.map_err(|_| SessionError::Malformed)?;
++    Ok(copilot_auto::parse_model_meta(&body))
++}
++
++#[derive(Debug, PartialEq)]
++enum Renewal {
++    Issued(AutoSession),
++    KeepStale,
++}
++
++/// @cc [owner:ghuntley,label:proxy] copilot-auto-refresh-postback
++/// `renew` MUST first post `stale`'s token back without a body. `Issued` MUST carry only a session
++/// Copilot issued, from that post-back or from the fallback acquire. When the post-back fails it
++/// MUST follow `after_failed_refresh` as of the failure, not as of the call: `Reuse` MUST be
++/// `KeepStale`, `Acquire` MUST acquire with the same credential, and `Unavailable` or a failed
++/// fallback acquire MUST be an error.
++async fn renew(
++    client: &Client,
++    access: &RenewalAccess,
++    stale: &AutoSession,
++) -> Result<Renewal, SessionError> {
++    match request_session_at(client, access, Some(&stale.token)).await {
++        Ok(fresh) => Ok(Renewal::Issued(fresh)),
++        Err(error) => match copilot_auto::after_failed_refresh(stale, error.failure(), now_ms()) {
++            Fallback::Reuse => Ok(Renewal::KeepStale),
++            Fallback::Acquire => request_session_at(client, access, None)
++                .await
++                .map(Renewal::Issued),
++            Fallback::Unavailable => Err(error),
++        },
++    }
++}
++
++struct PreparedPick {
++    session_header: http::HeaderValue,
++    model: String,
++    reason: Reason,
++}
++
++impl AutoState {
++    fn new(keep_hot_interval: Duration) -> Self {
++        Self {
++            conversations: Mutex::new(Conversations::default()),
++            reserves: Mutex::new(Reserves::default()),
++            meta: Mutex::new(ModelLists::default()),
++            gates: Gates::default(),
++            meta_gates: Gates::default(),
++            keep_hot_started: AtomicBool::new(false),
++            keep_hot_interval: keep_hot_interval.max(Duration::from_millis(1)),
++        }
++    }
++
++    async fn model_meta(
++        &self,
++        client: &Client,
++        account_id: &str,
++        access: &RenewalAccess,
++    ) -> Arc<Vec<ModelMeta>> {
++        let read = self.meta.lock().unwrap().read(account_id, now_ms());
++        let ticket = match read {
++            ListRead::Fresh(models) => return models,
++            ListRead::Due(ticket) => ticket,
++        };
++        let _gate = self.meta_gates.enter(account_id.to_string()).await;
++        let settled = self.meta.lock().unwrap().settled_since(account_id, ticket);
++        if let Some(models) = settled {
++            return models;
++        }
++        let now = now_ms();
++        let fetched = fetch_model_meta(client, access).await.map_err(|_| ());
++        self.meta.lock().unwrap().settle(account_id, now, fetched)
++    }
++
++    fn refill_reserve(self: &Arc<Self>, client: &Client, account_id: &str, access: RenewalAccess) {
++        let state = self.clone();
++        let (client, account_id) = (client.clone(), account_id.to_string());
++        tokio::spawn(async move {
++            if let Ok(session) = request_session_at(&client, &access, None).await {
++                let reserve = Reserve { session, access };
++                state.reserves.lock().unwrap().install(account_id, reserve);
++            }
++        });
++    }
++
++    fn ensure_keep_hot(self: &Arc<Self>, client: &Client) {
++        if self.keep_hot_started.swap(true, Ordering::SeqCst) {
++            return;
++        }
++        let state = self.clone();
++        let client = client.clone();
++        tokio::spawn(async move {
++            let mut ticker = tokio::time::interval(state.keep_hot_interval);
++            ticker.tick().await;
++            loop {
++                ticker.tick().await;
++                state.keep_hot(&client).await;
++            }
++        });
++    }
++
++    async fn keep_hot(&self, client: &Client) {
++        let now = now_ms();
++        let due = self.conversations.lock().unwrap().due_for_keep_hot(now);
++        for key in due {
++            let gate = self.gates.enter(key).await;
++            let current = self.conversations.lock().unwrap().peek_due(gate.key(), now);
++            let Some(conversation) = current else {
++                continue;
++            };
++            let stale = conversation.session();
++            if let Ok(Renewal::Issued(fresh)) = renew(client, &conversation.access, stale).await {
++                self.conversations
++                    .lock()
++                    .unwrap()
++                    .replace_session(gate.key(), &stale.token, fresh);
++            }
++        }
++        let stale = self.reserves.lock().unwrap().stale(now);
++        for (account_id, observed) in stale {
++            let next = match renew(client, &observed.access, &observed.session).await {
++                Ok(Renewal::Issued(fresh)) => Some(fresh),
++                Ok(Renewal::KeepStale) => continue,
++                Err(_) => None,
++            };
++            self.reserves
++                .lock()
++                .unwrap()
++                .replace_if_current(&account_id, &observed, next);
++        }
++    }
++
++    async fn resolve(
++        self: &Arc<Self>,
++        client: &Client,
++        account_id: &str,
++        access: RenewalAccess,
++        sticky: Option<&str>,
++        needs: RequestNeeds,
++    ) -> Result<PreparedPick, PrepareError> {
++        let gate = self.gates.enter(SessionKey::new(account_id, sticky)).await;
++        let key = gate.key();
++        let now = now_ms();
++        let existing = self.conversations.lock().unwrap().get(key);
++        let session = async {
++            match copilot_auto::plan(existing.as_ref().map(Conversation::session), now) {
++                Plan::Reuse(session) => Ok(session),
++                Plan::Refresh(stale) => match renew(client, &access, &stale).await? {
++                    Renewal::Issued(fresh) => Ok(fresh),
++                    Renewal::KeepStale => Ok(stale),
++                },
++                Plan::Acquire => {
++                    let reserve = self.reserves.lock().unwrap().take_fresh(account_id, now);
++                    let session = match reserve {
++                        Some(reserve) => Ok(reserve),
++                        None => request_session_at(client, &access, None).await,
++                    };
++                    self.refill_reserve(client, account_id, access.clone());
++                    session
++                }
++            }
++        };
++        let (session, meta) = tokio::join!(session, self.model_meta(client, account_id, &access));
++        let forget = || self.conversations.lock().unwrap().forget(key);
++        let session = session.map_err(|error| {
++            forget();
++            error.prepare_error()
++        })?;
++        let Ok(session_header) = http::HeaderValue::from_str(&session.token) else {
++            forget();
++            return Err(SessionError::Malformed.prepare_error());
++        };
++        let previous = existing.as_ref().map(|c| c.model.as_str());
++        let (model, reason) = copilot_auto::choose_for_request(&session, previous, &meta, needs);
++        let observed = existing.as_ref().map(|c| c.session().token.as_str());
++        let conversation = Conversation::prepared(session, model.clone(), access);
++        self.conversations
++            .lock()
++            .unwrap()
++            .commit_prepared(key.clone(), observed, conversation);
++        Ok(PreparedPick {
++            session_header,
++            model,
++            reason,
++        })
++    }
++}
++
+ impl CopilotBackend {
++    /// The backend with the default keep-hot interval (`KEEP_HOT_INTERVAL_MS`), which
++    /// `UNDERCLASS_COPILOT_AUTO_KEEP_HOT_MS` overrides.
++    pub fn new(cooldown_ms: i64) -> Self {
++        let keep_hot_ms = std::env::var("UNDERCLASS_COPILOT_AUTO_KEEP_HOT_MS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(copilot_auto::KEEP_HOT_INTERVAL_MS);
++        Self::with_keep_hot(cooldown_ms, Duration::from_millis(keep_hot_ms))
++    }
++
++    pub fn with_keep_hot(cooldown_ms: i64, keep_hot_interval: Duration) -> Self {
++        Self {
++            cooldown_ms,
++            auto: Arc::new(AutoState::new(keep_hot_interval)),
++        }
++    }
++
++    /// Starts keep-hot, and fetches the account's model list and a reserve session for its next
++    /// new auto conversation.
++    pub async fn warm_up(&self, client: &Client, account: &Account, token: &str) {
++        self.auto.ensure_keep_hot(client);
++        let access = renewal_access(account, token);
++        let (_, reserve) = tokio::join!(
++            self.auto.model_meta(client, &account.id, &access),
++            request_session_at(client, &access, None)
++        );
++        if let Ok(session) = reserve {
++            let reserve = Reserve { session, access };
++            self.auto
++                .reserves
++                .lock()
++                .unwrap()
++                .install(account.id.clone(), reserve);
++        }
++    }
++
+     fn base_for(&self, account: &Account) -> String {
+         api_base(account)
+     }
+@@ -492,6 +907,63 @@ impl Backend for CopilotBackend {
+         }
+         let _ = account;
+     }
++
++    /// @cc [owner:ghuntley,label:proxy] copilot-auto-resolution
++    /// A request whose model is the `auto` alias, on any endpoint except System One, MUST be sent
++    /// with the model `copilot_auto::choose_for_request` chooses from the conversation's auto-mode
++    /// session and with that session's token in `Copilot-Session-Token`, and MUST return the
++    /// resolved model. A new conversation MUST take the account's reserve session when one is
++    /// fresh, and concurrent requests in one conversation MUST share one session fetch. Every
++    /// other request MUST be left unchanged without contacting Copilot. The session token MUST NOT
++    /// be logged.
++    fn prepare_request<'a>(
++        &'a self,
++        client: &'a reqwest::Client,
++        account: &'a Account,
++        token: &'a str,
++        endpoint: &'a str,
++        sticky: Option<&'a str>,
++        body: &'a mut Value,
++        headers: &'a mut HeaderMap,
++    ) -> BoxFuture<'a, Result<Option<String>, PrepareError>> {
++        Box::pin(async move {
++            let wants_auto = body
++                .get("model")
++                .and_then(Value::as_str)
++                .is_some_and(copilot_auto::is_auto);
++            if !wants_auto || is_system_one(endpoint) {
++                return Ok(None);
++            }
++            self.auto.ensure_keep_hot(client);
++            let needs =
++                RequestNeeds::new(ListedEndpoint::from_path(endpoint), body_has_image(body));
++            let access = renewal_access(account, token);
++            let pick = self
++                .auto
++                .resolve(client, &account.id, access, sticky, needs)
++                .await?;
++            headers.insert(copilot_auto::SESSION_TOKEN_HEADER, pick.session_header);
++            if let Some(object) = body.as_object_mut() {
++                object.insert("model".into(), Value::String(pick.model.clone()));
++            }
++            tracing::info!(resolved = %pick.model, reason = pick.reason.as_str(), "copilot.auto_selected");
++            Ok(Some(pick.model))
++        })
++    }
++
++    /// @cc [owner:ghuntley,label:proxy] copilot-auto-session-dropped-on-rejection
++    /// When Copilot rejects an attempt's credential, the auto-mode state for that account and
++    /// conversation MUST be dropped, so the retry acquires a new session instead of resending a
++    /// token Copilot refused (`401 Invalid auto-mode selector`). A request in that conversation
++    /// that read its state before the drop MUST NOT store a conversation back when it finishes
++    /// preparing.
++    fn request_rejected(&self, account: &Account, sticky: Option<&str>) {
++        self.auto
++            .conversations
++            .lock()
++            .unwrap()
++            .forget(&SessionKey::new(&account.id, sticky));
++    }
+ }
+ 
+ pub fn fallback_catalog() -> Vec<ModelInfo> {
+@@ -518,11 +990,15 @@ pub fn fallback_catalog() -> Vec<ModelInfo> {
+ mod tests {
+     use super::*;
+     use crate::models::Outcome;
++    use axum::extract::State;
+     use serde_json::json;
++    use std::collections::VecDeque;
++    use std::sync::atomic::AtomicUsize;
++    use tokio::sync::Notify;
+ 
+     #[test]
+     fn stream_usage_preserves_explicit_client_choice() {
+-        let backend = CopilotBackend { cooldown_ms: 1000 };
++        let backend = CopilotBackend::new(1000);
+         let mut body =
+             json!({"stream": true, "stream_options": {"include_usage": false, "other": 1}});
+         assert!(!backend.auto_stream_usage("/v1/chat/completions", &mut body));
+@@ -537,7 +1013,7 @@ mod tests {
+ 
+     #[test]
+     fn enterprise_urls_rewrite_to_copilot_api_host() {
+-        let backend = CopilotBackend { cooldown_ms: 1000 };
++        let backend = CopilotBackend::new(1000);
+         let mut account = crate::flows::new_account(BackendId::Copilot, "x".into());
+         assert_eq!(
+             backend.rewrite_url("/v1/responses", &account),
+@@ -606,7 +1082,7 @@ mod tests {
+ 
+     #[test]
+     fn serves_system_one_alongside_openai() {
+-        let backend = CopilotBackend { cooldown_ms: 1000 };
++        let backend = CopilotBackend::new(1000);
+         assert_eq!(backend.surfaces(), &[Surface::OpenAI, Surface::SystemOne]);
+         let account = crate::flows::new_account(BackendId::Copilot, "x".into());
+         assert_eq!(
+@@ -617,7 +1093,7 @@ mod tests {
+ 
+     #[test]
+     fn system_one_bodies_travel_verbatim() {
+-        let backend = CopilotBackend { cooldown_ms: 1000 };
++        let backend = CopilotBackend::new(1000);
+         assert!(backend.forward_body_verbatim("/v1/systemone"));
+         assert!(backend.forward_body_verbatim("/systemone"));
+         assert!(!backend.forward_body_verbatim("/v1/chat/completions"));
+@@ -626,9 +1102,7 @@ mod tests {
+ 
+     #[test]
+     fn system_one_distinguishes_invalid_tokens_from_model_refusals() {
+-        let backend = CopilotBackend {
+-            cooldown_ms: 60_000,
+-        };
++        let backend = CopilotBackend::new(60_000);
+         let headers = HeaderMap::new();
+         for endpoint in ["/v1/systemone", "/systemone"] {
+             for status in [401, 403] {
+@@ -666,6 +1140,433 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn failed_model_sessions_cool_only_the_auto_model() {
++        for error in [SessionError::Network, SessionError::Status(502)] {
++            assert!(
++                matches!(error.prepare_error(), PrepareError::Transient { .. }),
++                "{error:?}"
++            );
++        }
++        for status in [400, 401, 403, 404, 429] {
++            assert!(
++                matches!(
++                    SessionError::Status(status).prepare_error(),
++                    PrepareError::ModelUnavailable { status: s, .. } if s == status
++                ),
++                "{status}"
++            );
++        }
++        assert!(matches!(
++            SessionError::Malformed.prepare_error(),
++            PrepareError::ModelUnavailable { status: 502, .. }
++        ));
++    }
++
++    #[tokio::test]
++    async fn only_auto_requests_are_prepared() {
++        let backend = CopilotBackend::new(1000);
++        let mut account = crate::flows::new_account(BackendId::Copilot, "x".into());
++        account.enterprise_url = Some("unreachable.invalid".into());
++        let client = Client::new();
++        for (endpoint, model) in [
++            ("/v1/chat/completions", "gpt-5.5"),
++            ("/v1/responses", "gpt-5.5"),
++            ("/v1/systemone", "auto"),
++            ("/systemone", "auto"),
++        ] {
++            let mut body = json!({"model": model, "messages": []});
++            let before = body.clone();
++            let mut headers = HeaderMap::new();
++            let resolved = backend
++                .prepare_request(
++                    &client,
++                    &account,
++                    "tok",
++                    endpoint,
++                    Some("conv"),
++                    &mut body,
++                    &mut headers,
++                )
++                .await;
++            assert_eq!(resolved, Ok(None), "{endpoint} {model}");
++            assert_eq!(body, before, "{endpoint} {model}");
++            assert!(headers.is_empty(), "{endpoint} {model}");
++        }
++    }
++
++    #[test]
++    fn a_rejected_credential_drops_the_conversation_session() {
++        let backend = CopilotBackend::new(1000);
++        let account = crate::flows::new_account(BackendId::Copilot, "x".into());
++        let session = |token: &str| AutoSession {
++            token: token.into(),
++            server_pick: "m".into(),
++            available_models: vec!["m".into()],
++            expires_at_ms: None,
++            discount: None,
++        };
++        let conversation = SessionKey::new(&account.id, Some("conv"));
++        let other = SessionKey::new(&account.id, Some("other"));
++        let access = RenewalAccess {
++            api_base: "http://127.0.0.1:1".into(),
++            bearer: "tok".to_string().into(),
++        };
++        let state =
++            |token: &str| Conversation::prepared(session(token), "m".into(), access.clone());
++        {
++            let mut conversations = backend.auto.conversations.lock().unwrap();
++            conversations.put(conversation.clone(), state("a"));
++            conversations.put(other.clone(), state("b"));
++        }
++        backend.request_rejected(&account, Some("conv"));
++        let mut conversations = backend.auto.conversations.lock().unwrap();
++        assert!(conversations.get(&conversation).is_none());
++        assert_eq!(
++            conversations.get(&other).map(|c| c.session().token.clone()),
++            Some("b".into())
++        );
++    }
++
++    #[derive(Default)]
++    struct Stub {
++        lifetime_secs: i64,
++        sessions: Mutex<VecDeque<(u16, u64)>>,
++        models: Mutex<VecDeque<(u16, u64)>>,
++        held: Mutex<Option<Arc<(Notify, Notify)>>>,
++        seen: Mutex<Vec<Seen>>,
++        issued: AtomicUsize,
++    }
++
++    #[derive(Clone, Debug)]
++    struct Seen {
++        path: String,
++        authorization: Option<String>,
++        session: Option<String>,
++        body: String,
++    }
++
++    async fn stub_reply(
++        State(stub): State<Arc<Stub>>,
++        uri: http::Uri,
++        headers: HeaderMap,
++        body: String,
++    ) -> axum::response::Response {
++        use axum::response::IntoResponse;
++        let header = |name: &str| {
++            headers
++                .get(name)
++                .and_then(|v| v.to_str().ok())
++                .map(str::to_string)
++        };
++        stub.seen.lock().unwrap().push(Seen {
++            path: uri.path().to_string(),
++            authorization: header("authorization"),
++            session: header(copilot_auto::SESSION_TOKEN_HEADER),
++            body,
++        });
++        let listing = uri.path() == "/models";
++        let queue = if listing {
++            &stub.models
++        } else {
++            &stub.sessions
++        };
++        let (status, delay_ms) = queue.lock().unwrap().pop_front().unwrap_or((200, 0));
++        let held = listing.then(|| stub.held.lock().unwrap().take()).flatten();
++        if let Some(held) = held {
++            held.0.notify_one();
++            held.1.notified().await;
++        }
++        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
++        let status = axum::http::StatusCode::from_u16(status).unwrap();
++        if !status.is_success() {
++            return status.into_response();
++        }
++        if listing {
++            return axum::Json(json!({"data": [{"id": "m", "capabilities": {"type": "chat"}}]}))
++                .into_response();
++        }
++        let n = stub.issued.fetch_add(1, Ordering::SeqCst) + 1;
++        axum::Json(json!({
++            "session_token": format!("issued-{n}"),
++            "selected_model": "m",
++            "available_models": ["m"],
++            "expires_at": now_ms() / 1000 + stub.lifetime_secs,
++        }))
++        .into_response()
++    }
++
++    async fn serve(stub: Arc<Stub>) -> RenewalAccess {
++        let app = axum::Router::new().fallback(stub_reply).with_state(stub);
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let api_base = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(axum::serve(listener, app).into_future());
++        RenewalAccess {
++            api_base,
++            bearer: "stub-bearer".to_string().into(),
++        }
++    }
++
++    fn stale_session(expires_at_ms: i64) -> AutoSession {
++        AutoSession {
++            token: "stale-token".into(),
++            server_pick: "m".into(),
++            available_models: vec!["m".into()],
++            expires_at_ms: Some(expires_at_ms),
++            discount: None,
++        }
++    }
++
++    async fn renew_against(
++        stub: &Stub,
++        access: &RenewalAccess,
++        replies: &[(u16, u64)],
++        stale: AutoSession,
++    ) -> (Result<Renewal, SessionError>, Vec<Seen>) {
++        *stub.sessions.lock().unwrap() = replies.iter().copied().collect();
++        stub.seen.lock().unwrap().clear();
++        let renewal = renew(&Client::new(), access, &stale).await;
++        (renewal, std::mem::take(&mut *stub.seen.lock().unwrap()))
++    }
++
++    #[tokio::test]
++    async fn renewal_posts_the_token_back_and_falls_back_like_the_cli() {
++        let stub = Arc::new(Stub {
++            lifetime_secs: 3600,
++            ..Stub::default()
++        });
++        let access = serve(stub.clone()).await;
++        let acquire = copilot_auto::acquire_body().to_string();
++        let usable = || stale_session(now_ms() + 60_000);
++
++        let (renewal, seen) = renew_against(&stub, &access, &[(200, 0)], usable()).await;
++        assert!(matches!(renewal, Ok(Renewal::Issued(ref s)) if s.token.starts_with("issued-")));
++        assert_eq!(seen.len(), 1);
++        assert_eq!(seen[0].path, "/models/session");
++        assert_eq!(seen[0].session.as_deref(), Some("stale-token"));
++        assert_eq!(seen[0].body, "", "posted back without a body");
++        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer stub-bearer"));
++
++        let (renewal, seen) = renew_against(&stub, &access, &[(401, 0), (200, 0)], usable()).await;
++        assert!(matches!(renewal, Ok(Renewal::Issued(_))), "{renewal:?}");
++        assert_eq!(seen.len(), 2);
++        assert_eq!(seen[1].session, None, "a rejected session is not resent");
++        assert_eq!(seen[1].body, acquire);
++        assert_eq!(seen[1].authorization.as_deref(), Some("Bearer stub-bearer"));
++
++        let (renewal, seen) = renew_against(&stub, &access, &[(404, 0)], usable()).await;
++        assert_eq!(renewal, Err(SessionError::Status(404)));
++        assert_eq!(seen.len(), 1, "no acquire once auto mode is unavailable");
++
++        let (renewal, seen) = renew_against(&stub, &access, &[(502, 0)], usable()).await;
++        assert_eq!(renewal, Ok(Renewal::KeepStale));
++        assert_eq!(seen.len(), 1);
++
++        let expired = stale_session(now_ms() - 1);
++        let (renewal, seen) = renew_against(&stub, &access, &[(502, 0), (200, 0)], expired).await;
++        assert!(matches!(renewal, Ok(Renewal::Issued(_))), "{renewal:?}");
++        assert_eq!(seen.len(), 2);
++        assert_eq!(seen[1].body, acquire);
++
++        let expiring = stale_session(now_ms() + 200);
++        let (renewal, seen) =
++            renew_against(&stub, &access, &[(502, 400), (200, 0)], expiring).await;
++        assert!(
++            matches!(renewal, Ok(Renewal::Issued(_))),
++            "a session that expired during the failed post-back is not reused: {renewal:?}"
++        );
++        assert_eq!(seen.len(), 2);
++
++        let (renewal, seen) = renew_against(&stub, &access, &[(401, 0), (503, 0)], usable()).await;
++        assert_eq!(renewal, Err(SessionError::Status(503)));
++        assert_eq!(seen.len(), 2);
++    }
++
++    #[tokio::test]
++    async fn a_gate_admits_one_turn_per_key_and_leaves_no_idle_entry() {
++        let gates = Arc::new(Gates::<&'static str>::default());
++        let entries = |gates: &Gates<&str>| gates.map.lock().unwrap().len();
++        let wait = Duration::from_millis(50);
++
++        let held = gates.enter("a").await;
++        assert!(tokio::time::timeout(wait, gates.enter("a")).await.is_err());
++        let other = tokio::time::timeout(wait, gates.enter("b")).await;
++        assert!(other.is_ok(), "another key does not wait");
++        assert_eq!(entries(&gates), 2);
++        drop(other);
++        assert_eq!(entries(&gates), 1);
++        let queued = tokio::spawn({
++            let gates = gates.clone();
++            async move { *gates.enter("a").await.key() }
++        });
++        tokio::time::sleep(wait).await;
++        assert!(!queued.is_finished(), "the turn waits for the holder");
++        drop(held);
++        assert_eq!(queued.await.unwrap(), "a");
++        assert_eq!(
++            entries(&gates),
++            0,
++            "the last turn to leave removes the entry"
++        );
++
++        let held = gates.enter("c").await;
++        let waiter = tokio::spawn({
++            let gates = gates.clone();
++            async move { drop(gates.enter("c").await) }
++        });
++        tokio::time::sleep(wait).await;
++        waiter.abort();
++        drop(held);
++        assert!(waiter.await.unwrap_err().is_cancelled());
++        assert_eq!(
++            entries(&gates),
++            0,
++            "a cancelled last waiter removes the entry"
++        );
++
++        let holder = tokio::spawn({
++            let gates = gates.clone();
++            async move {
++                let _gate = gates.enter("d").await;
++                std::future::pending::<()>().await
++            }
++        });
++        tokio::time::sleep(wait).await;
++        assert_eq!(entries(&gates), 1);
++        holder.abort();
++        assert!(holder.await.unwrap_err().is_cancelled());
++        assert_eq!(entries(&gates), 0, "an aborted holder removes the entry");
++        let again = tokio::time::timeout(wait, gates.enter("d")).await;
++        assert!(again.is_ok(), "the key is free again");
++        drop(again);
++        assert_eq!(entries(&gates), 0);
++    }
++
++    #[tokio::test]
++    async fn concurrent_model_list_misses_share_one_fetch_and_its_failure() {
++        let stub = Arc::new(Stub::default());
++        *stub.models.lock().unwrap() = VecDeque::from([(500, 100), (200, 100), (500, 0)]);
++        let access = serve(stub.clone()).await;
++        let state = AutoState::new(Duration::from_secs(3600));
++        let client = Client::new();
++        let fetches = || stub.seen.lock().unwrap().len();
++        let lookup = || state.model_meta(&client, "acct", &access);
++
++        let (a, b) = tokio::join!(lookup(), lookup());
++        assert!(a.is_empty() && b.is_empty(), "no list yet");
++        assert_eq!(fetches(), 1, "the failed fetch was shared");
++        let (a, b) = tokio::join!(lookup(), lookup());
++        assert_eq!((a.len(), b.len()), (1, 1));
++        assert_eq!(fetches(), 2, "the next miss retried once");
++        assert_eq!(lookup().await.len(), 1);
++        assert_eq!(fetches(), 2, "an unexpired list is not refetched");
++
++        let old = vec![ModelMeta {
++            id: "old".into(),
++            vendor: "v".into(),
++            vision: false,
++            endpoints: None,
++        }];
++        let expired = now_ms() - copilot_auto::META_TTL_MS;
++        state
++            .meta
++            .lock()
++            .unwrap()
++            .settle("acct", expired, Ok(old.clone()));
++        assert_eq!(
++            *lookup().await,
++            old,
++            "an expired list outlives a failed refetch"
++        );
++        assert_eq!(fetches(), 3);
++    }
++
++    #[tokio::test]
++    async fn a_turn_keeps_hot_the_session_it_prepared_even_one_it_fetched() {
++        let stub = Arc::new(Stub {
++            lifetime_secs: 60,
++            ..Stub::default()
++        });
++        let access = serve(stub.clone()).await;
++        let state = Arc::new(AutoState::new(Duration::from_secs(3600)));
++        let client = Client::new();
++        let key = SessionKey::new("acct", Some("conv"));
++        let needs = RequestNeeds::new(Some(ListedEndpoint::ChatCompletions), false);
++        let due = || {
++            let conversations = state.conversations.lock().unwrap();
++            conversations.due_for_keep_hot(now_ms()).contains(&key)
++        };
++        let stored = || {
++            let conversation = state.conversations.lock().unwrap().get(&key);
++            conversation.map(|c| c.session().token.clone())
++        };
++        let turn = || state.resolve(&client, "acct", access.clone(), Some("conv"), needs);
++        let sent = |pick: PreparedPick| pick.session_header.to_str().unwrap().to_string();
++
++        let first = sent(turn().await.unwrap());
++        assert_eq!(stored().as_deref(), Some(first.as_str()));
++        assert!(due(), "a session acquired inline is kept hot");
++        let second = sent(turn().await.unwrap());
++        assert_ne!(second, first);
++        assert_eq!(stored().as_deref(), Some(second.as_str()));
++        let posted_back =
++            stub.seen.lock().unwrap().iter().any(|seen| {
++                seen.session.as_deref() == Some(first.as_str()) && seen.body.is_empty()
++            });
++        assert!(
++            posted_back,
++            "the request-path refresh posted the token back"
++        );
++        assert!(due(), "a session refreshed on the request path is kept hot");
++
++        state.keep_hot(&client).await;
++        assert!(!due(), "a renewed session waits for its next turn");
++        assert_ne!(stored().as_deref(), Some(second.as_str()));
++        let third = sent(turn().await.unwrap());
++        assert_eq!(stored().as_deref(), Some(third.as_str()));
++        assert!(due(), "the next turn makes it eligible again");
++    }
++
++    #[tokio::test]
++    async fn a_turn_that_read_a_rejected_session_does_not_store_it_back() {
++        let held = Arc::new((Notify::new(), Notify::new()));
++        let stub = Arc::new(Stub {
++            held: Mutex::new(Some(held.clone())),
++            ..Stub::default()
++        });
++        let access = serve(stub.clone()).await;
++        let backend = Arc::new(CopilotBackend::new(1000));
++        let account = crate::flows::new_account(BackendId::Copilot, "x".into());
++        let key = SessionKey::new(&account.id, Some("conv"));
++        let rejected = AutoSession {
++            expires_at_ms: None,
++            ..stale_session(0)
++        };
++        let conversation = Conversation::prepared(rejected, "m".into(), access.clone());
++        backend
++            .auto
++            .conversations
++            .lock()
++            .unwrap()
++            .put(key.clone(), conversation);
++        let turn = tokio::spawn({
++            let (backend, account_id) = (backend.clone(), account.id.clone());
++            async move {
++                let (client, needs) = (Client::new(), RequestNeeds::new(None, false));
++                let pick = backend
++                    .auto
++                    .resolve(&client, &account_id, access, Some("conv"), needs);
++                pick.await.map(|pick| pick.session_header)
++            }
++        });
++        held.0.notified().await;
++        backend.request_rejected(&account, Some("conv"));
++        held.1.notify_one();
++        assert_eq!(turn.await.unwrap().unwrap(), "stale-token");
++        let stored = backend.auto.conversations.lock().unwrap().get(&key);
++        assert!(stored.is_none(), "the rejection wins: {stored:?}");
++    }
++
+     #[test]
+     fn vision_detection_finds_image_parts() {
+         let chat = json!({"messages": [
+diff --git a/src/copilot_auto.rs b/src/copilot_auto.rs
+new file mode 100644
+index 0000000..80783c7
+--- /dev/null
++++ b/src/copilot_auto.rs
+@@ -0,0 +1,1232 @@
++//! Copilot serves no model called `auto`. Its own clients (the Copilot CLI and VS Code) post
++//! `{"auto_mode":{"model_hints":["auto"]}}` to `/models/session` and get a session back: the model
++//! Copilot selected, the models the session admits, a session token, and its expiry in epoch
++//! seconds. Requests then name a model the session admits and carry the token in
++//! `Copilot-Session-Token`, and Copilot bills them at the session's discount.
++
++use crate::models::ModelInfo;
++use lru::LruCache;
++use serde_json::Value;
++use std::collections::HashMap;
++use std::num::NonZeroUsize;
++use std::sync::Arc;
++
++pub const AUTO_MODEL: &str = "auto";
++pub const SESSION_TOKEN_HEADER: &str = "copilot-session-token";
++pub const MODEL_HINT: &str = "auto";
++pub const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
++pub const SESSION_CAP: usize = 1024;
++
++pub fn is_auto(model: &str) -> bool {
++    crate::models::normalize_model_name(model) == AUTO_MODEL
++}
++
++pub fn acquire_body() -> Value {
++    serde_json::json!({"auto_mode": {"model_hints": [MODEL_HINT]}})
++}
++
++#[derive(Clone, PartialEq)]
++pub struct AutoSession {
++    /// Sent as `Copilot-Session-Token`. Never logged.
++    pub token: String,
++    pub server_pick: String,
++    pub available_models: Vec<String>,
++    /// When the session expires, in epoch milliseconds; `None` when Copilot gave no expiry.
++    pub expires_at_ms: Option<i64>,
++    /// The fraction Copilot discounts `server_pick` by in this session, when it reports one.
++    pub discount: Option<f64>,
++}
++
++impl std::fmt::Debug for AutoSession {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("AutoSession")
++            .field("token", &"<redacted>")
++            .field("server_pick", &self.server_pick)
++            .field("available_models", &self.available_models)
++            .field("expires_at_ms", &self.expires_at_ms)
++            .field("discount", &self.discount)
++            .finish()
++    }
++}
++
++/// @cc [owner:ghuntley,label:proxy] copilot-auto-server-pick
++/// Copilot's pick for a session MUST be the model it selected (`selected_model`), as the Copilot
++/// CLI reads it; only when the session names none MUST it be the first model the session
++/// admits. Empty model names MUST be ignored, and a session with neither MUST resolve to
++/// no model.
++pub fn choose_model(selected: Option<&str>, available: &[String]) -> Option<String> {
++    selected
++        .filter(|model| !model.is_empty())
++        .map(str::to_string)
++        .or_else(|| available.iter().find(|model| !model.is_empty()).cloned())
++}
++
++/// @cc [owner:ghuntley,label:proxy] copilot-auto-session-parse
++/// `parse_session` MUST return `None` unless the body has a non-blank `session_token` and the
++/// session resolves to a model (`choose_model`). `expires_at` MUST be read as epoch seconds and
++/// stored as milliseconds; a missing, non-positive, or non-numeric expiry MUST be `None`. It MUST
++/// NOT panic on any input.
++pub fn parse_session(body: &Value) -> Option<AutoSession> {
++    let token = body.get("session_token")?.as_str()?;
++    if token.trim().is_empty() {
++        return None;
++    }
++    let available_models: Vec<String> = body
++        .get("available_models")
++        .and_then(Value::as_array)
++        .map(|items| {
++            items
++                .iter()
++                .filter_map(Value::as_str)
++                .filter(|model| !model.is_empty())
++                .map(str::to_string)
++                .collect()
++        })
++        .unwrap_or_default();
++    let selected = body.get("selected_model").and_then(Value::as_str);
++    let model = choose_model(selected, &available_models)?;
++    let expires_at_ms = body
++        .get("expires_at")
++        .and_then(Value::as_f64)
++        .filter(|secs| secs.is_finite() && *secs > 0.0)
++        .map(|secs| (secs * 1000.0).min(i64::MAX as f64) as i64);
++    let discount = body
++        .get("discounted_costs")
++        .and_then(|costs| costs.get(&model))
++        .and_then(Value::as_f64);
++    Some(AutoSession {
++        token: token.to_string(),
++        server_pick: model,
++        available_models,
++        expires_at_ms,
++        discount,
++    })
++}
++
++/// Whether a session can be reused without a refresh: more than `REFRESH_MARGIN_MS` of it remains,
++/// or it has no expiry.
++pub fn is_fresh(session: &AutoSession, now_ms: i64) -> bool {
++    session
++        .expires_at_ms
++        .is_none_or(|expires| expires.saturating_sub(now_ms) > REFRESH_MARGIN_MS)
++}
++
++/// Whether a session has not yet expired, even if it is due for a refresh.
++pub fn is_usable(session: &AutoSession, now_ms: i64) -> bool {
++    session.expires_at_ms.is_none_or(|expires| expires > now_ms)
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum Plan {
++    Reuse(AutoSession),
++    Refresh(AutoSession),
++    Acquire,
++}
++
++/// @cc [owner:ghuntley,label:proxy] copilot-auto-session-plan
++/// With no cached session, `plan` MUST acquire one. A cached session MUST be reused exactly when it
++/// is fresh (more than `REFRESH_MARGIN_MS` left, or no expiry) and refreshed otherwise.
++pub fn plan(cached: Option<&AutoSession>, now_ms: i64) -> Plan {
++    match cached {
++        None => Plan::Acquire,
++        Some(session) if is_fresh(session, now_ms) => Plan::Reuse(session.clone()),
++        Some(session) => Plan::Refresh(session.clone()),
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SessionFailure {
++    /// Copilot refused the session token or the credential (401).
++    Rejected,
++    /// Copilot does not offer auto mode here (404).
++    Unsupported,
++    /// Anything else: a network failure, another status, or a malformed session.
++    Other,
++}
++
++impl SessionFailure {
++    /// The failure an upstream status (or `None`, no response) represents.
++    pub fn from_status(status: Option<u16>) -> Self {
++        match status {
++            Some(401) => Self::Rejected,
++            Some(404) => Self::Unsupported,
++            _ => Self::Other,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Fallback {
++    Reuse,
++    Acquire,
++    Unavailable,
++}
++
++/// @cc [owner:ghuntley,label:proxy] copilot-auto-refresh-fallback
++/// After a failed refresh, as the Copilot CLI does: a rejected session (401) MUST be replaced by a
++/// new one, and an unsupported endpoint (404) MUST make auto mode unavailable. Any other failure
++/// MUST keep the stale session while it has not expired, and MUST acquire a new one once it has.
++/// An expired session MUST never be reused.
++pub fn after_failed_refresh(stale: &AutoSession, failure: SessionFailure, now_ms: i64) -> Fallback {
++    match failure {
++        SessionFailure::Rejected => Fallback::Acquire,
++        SessionFailure::Unsupported => Fallback::Unavailable,
++        SessionFailure::Other if is_usable(stale, now_ms) => Fallback::Reuse,
++        SessionFailure::Other => Fallback::Acquire,
++    }
++}
++
++/// The account and conversation a session belongs to. Requests without a sticky key share one
++/// session per account.
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub struct SessionKey {
++    account_id: String,
++    conversation: String,
++}
++
++impl SessionKey {
++    pub fn new(account_id: &str, sticky: Option<&str>) -> Self {
++        Self {
++            account_id: account_id.to_string(),
++            conversation: sticky.unwrap_or_default().to_string(),
++        }
++    }
++}
++
++/// @cc [owner:ghuntley,label:pool] copilot-auto-catalog-entry
++/// `with_auto_entry` MUST add exactly one `auto` entry when the catalog lists at least one model an
++/// auto-mode session admits (`admitted`), with the smallest context, input, and output limits of
++/// those listed models, and MUST keep every other entry. When it lists none of them, or already
++/// lists `auto`, the catalog MUST be returned unchanged. When it adds the entry, the result MUST be
++/// sorted by id.
++pub fn with_auto_entry(mut models: Vec<ModelInfo>, admitted: &[String]) -> Vec<ModelInfo> {
++    if models.iter().any(|model| is_auto(&model.id)) {
++        return models;
++    }
++    let candidates: Vec<&ModelInfo> = models
++        .iter()
++        .filter(|model| admitted.contains(&model.id))
++        .collect();
++    if candidates.is_empty() {
++        return models;
++    }
++    let smallest = |limit: fn(&ModelInfo) -> i64| candidates.iter().map(|m| limit(m)).min();
++    let entry = ModelInfo {
++        id: AUTO_MODEL.to_string(),
++        name: "Auto (Copilot)".to_string(),
++        context: smallest(|model| model.context).unwrap_or_default(),
++        input: smallest(|model| model.input).unwrap_or_default(),
++        output: smallest(|model| model.output).unwrap_or_default(),
++    };
++    models.push(entry);
++    models.sort_by(|a, b| a.id.cmp(&b.id));
++    models
++}
++
++pub const KEEP_HOT_INTERVAL_MS: u64 = 60_000;
++pub const META_TTL_MS: i64 = 60 * 60 * 1000;
++
++/// What Copilot's model list (`GET /models`) says about a model: its provider, whether it takes
++/// images, and the endpoints it serves (`None` when Copilot lists none, which means chat
++/// completions).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ModelMeta {
++    pub id: String,
++    pub vendor: String,
++    pub vision: bool,
++    pub endpoints: Option<Vec<String>>,
++}
++
++/// The chat models in a `GET /models` body. Models disabled by policy and non-chat models
++/// (classifiers, embeddings) are left out.
++pub fn parse_model_meta(body: &Value) -> Vec<ModelMeta> {
++    let Some(items) = body.get("data").and_then(Value::as_array) else {
++        return Vec::new();
++    };
++    items
++        .iter()
++        .filter_map(|item| {
++            let id = item
++                .get("id")
++                .and_then(Value::as_str)
++                .filter(|id| !id.is_empty())?;
++            let capabilities = item.get("capabilities");
++            let kind = capabilities
++                .and_then(|c| c.get("type"))
++                .and_then(Value::as_str);
++            let disabled = item
++                .pointer("/policy/state")
++                .and_then(Value::as_str)
++                .is_some_and(|state| state == "disabled");
++            if disabled || kind.is_some_and(|kind| kind != "chat") {
++                return None;
++            }
++            Some(ModelMeta {
++                id: id.to_string(),
++                vendor: item
++                    .get("vendor")
++                    .and_then(Value::as_str)
++                    .unwrap_or_default()
++                    .to_string(),
++                vision: capabilities
++                    .and_then(|c| c.pointer("/supports/vision"))
++                    .and_then(Value::as_bool)
++                    .unwrap_or(false),
++                endpoints: item
++                    .get("supported_endpoints")
++                    .and_then(Value::as_array)
++                    .map(|list| {
++                        list.iter()
++                            .filter_map(Value::as_str)
++                            .map(str::to_string)
++                            .collect()
++                    }),
++            })
++        })
++        .collect()
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ListedEndpoint {
++    Responses,
++    ChatCompletions,
++}
++
++impl ListedEndpoint {
++    pub fn from_path(path: &str) -> Option<Self> {
++        if path.ends_with("/responses") {
++            Some(Self::Responses)
++        } else if path.ends_with("/chat/completions") {
++            Some(Self::ChatCompletions)
++        } else {
++            None
++        }
++    }
++
++    fn copilot_name(self) -> &'static str {
++        match self {
++            Self::Responses => "/responses",
++            Self::ChatCompletions => "/chat/completions",
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RequestNeeds {
++    endpoint: Option<ListedEndpoint>,
++    has_image: bool,
++}
++
++impl RequestNeeds {
++    pub fn new(endpoint: Option<ListedEndpoint>, has_image: bool) -> Self {
++        Self {
++            endpoint,
++            has_image,
++        }
++    }
++}
++
++impl ModelMeta {
++    pub fn serves(&self, endpoint: ListedEndpoint) -> bool {
++        match &self.endpoints {
++            None => endpoint == ListedEndpoint::ChatCompletions,
++            Some(list) => list.iter().any(|served| served == endpoint.copilot_name()),
++        }
++    }
++}
++
++/// Whether the model list rules a model out for a request. A model the list does not describe
++/// is not ruled out: Copilot decides.
++pub fn ruled_out(meta: Option<&ModelMeta>, needs: RequestNeeds) -> bool {
++    meta.is_some_and(|meta| {
++        needs
++            .endpoint
++            .is_some_and(|endpoint| !meta.serves(endpoint))
++            || (needs.has_image && !meta.vision)
++    })
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Reason {
++    /// Copilot's pick.
++    Server,
++    /// The conversation's previous model, which the session still offers.
++    Continuity,
++    /// Copilot's pick does not serve the client's endpoint.
++    EndpointOverride,
++    /// The request has an image and Copilot's pick takes none.
++    VisionOverride,
++}
++
++impl Reason {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Server => "server",
++            Self::Continuity => "continuity",
++            Self::EndpointOverride => "endpoint_override",
++            Self::VisionOverride => "vision_override",
++        }
++    }
++}
++
++/// @cc [owner:ghuntley,label:proxy] copilot-auto-model-choice
++/// `choose_for_request` MUST keep the conversation's previous model while the session offers it
++/// and the model list does not rule it out (`ruled_out`). Otherwise it MUST send Copilot's pick
++/// (`AutoSession::server_pick`), unless the list rules that out: then it MUST send the first model the
++/// session offers that the list does not rule out. A model the list does not describe MUST NOT be
++/// ruled out. A request without a `ListedEndpoint` (an endpoint the model list does not name)
++/// MUST NOT rule any model out by endpoint. When every offered model is ruled out, it MUST
++/// send Copilot's pick and let Copilot answer. It MUST always return a model the session offers
++/// or Copilot's pick.
++pub fn choose_for_request(
++    session: &AutoSession,
++    previous: Option<&str>,
++    known: &[ModelMeta],
++    needs: RequestNeeds,
++) -> (String, Reason) {
++    let meta = |id: &str| known.iter().find(|meta| meta.id == id);
++    let offered =
++        |id: &str| id == session.server_pick || session.available_models.iter().any(|m| m == id);
++    if let Some(previous) = previous.filter(|id| offered(id))
++        && !ruled_out(meta(previous), needs)
++    {
++        let reason = if previous == session.server_pick {
++            Reason::Server
++        } else {
++            Reason::Continuity
++        };
++        return (previous.to_string(), reason);
++    }
++    let pick = meta(&session.server_pick);
++    if !ruled_out(pick, needs) {
++        return (session.server_pick.clone(), Reason::Server);
++    }
++    let reason = if pick.is_some_and(|meta| needs.endpoint.is_some_and(|e| !meta.serves(e))) {
++        Reason::EndpointOverride
++    } else {
++        Reason::VisionOverride
++    };
++    match session
++        .available_models
++        .iter()
++        .find(|id| !ruled_out(meta(id), needs))
++    {
++        Some(id) => (id.clone(), reason),
++        None => (session.server_pick.clone(), Reason::Server),
++    }
++}
++
++#[derive(Clone, PartialEq, Eq)]
++pub struct Bearer(String);
++
++impl From<String> for Bearer {
++    fn from(value: String) -> Self {
++        Self(value)
++    }
++}
++
++impl std::fmt::Debug for Bearer {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("<redacted>")
++    }
++}
++
++impl Bearer {
++    pub(crate) fn for_authorization(&self) -> &str {
++        &self.0
++    }
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct RenewalAccess {
++    pub api_base: String,
++    pub bearer: Bearer,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++enum TurnSession {
++    PreparedForTurn(AutoSession),
++    AwaitingTurn(AutoSession),
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct Conversation {
++    session: TurnSession,
++    pub model: String,
++    pub access: RenewalAccess,
++}
++
++impl Conversation {
++    /// @cc [owner:ghuntley,label:proxy] copilot-auto-turn-activity
++    /// A conversation built by `prepared` MUST be due for keep-hot (`needs_keep_hot`) exactly when
++    /// its session is not fresh. Every session a turn is prepared with MUST be stored this way,
++    /// including a session issued while preparing that turn (an inline acquire or a refresh).
++    pub fn prepared(session: AutoSession, model: String, access: RenewalAccess) -> Self {
++        Self {
++            session: TurnSession::PreparedForTurn(session),
++            model,
++            access,
++        }
++    }
++
++    pub fn session(&self) -> &AutoSession {
++        match &self.session {
++            TurnSession::PreparedForTurn(session) | TurnSession::AwaitingTurn(session) => session,
++        }
++    }
++}
++
++pub fn needs_keep_hot(conversation: &Conversation, now_ms: i64) -> bool {
++    matches!(&conversation.session, TurnSession::PreparedForTurn(session) if !is_fresh(session, now_ms))
++}
++
++/// @cc [owner:ghuntley,label:proxy] copilot-auto-conversation-cache-bounded
++/// `Conversations` MUST hold at most its capacity (at least 1) of conversations, evicting the least
++/// recently used. The conversation most recently stored under a key (`put`, or a `commit_prepared`
++/// that returns true) MUST be returned for that key until it is replaced, forgotten, or evicted,
++/// and a forgotten key MUST return nothing. `commit_prepared` MUST store only while the key holds
++/// the observed session (no conversation, when `observed` is `None`), and MUST otherwise change
++/// nothing and return false. `replace_session` MUST change a conversation only while it still
++/// holds the session that was renewed, MUST keep its model and access, and MUST leave the new
++/// session awaiting a turn: not due for keep-hot until a turn is prepared with it.
++/// `due_for_keep_hot` MUST return the keys of exactly the conversations `needs_keep_hot` selects,
++/// and `peek_due` MUST return a key's conversation only when `needs_keep_hot` selects it.
++/// `replace_session`, `due_for_keep_hot`, and `peek_due` MUST NOT change recency.
++pub struct Conversations {
++    entries: LruCache<SessionKey, Conversation>,
++}
++
++impl Default for Conversations {
++    fn default() -> Self {
++        Self::with_capacity(SESSION_CAP)
++    }
++}
++
++impl Conversations {
++    pub fn with_capacity(capacity: usize) -> Self {
++        Self {
++            entries: LruCache::new(NonZeroUsize::new(capacity.max(1)).expect("non-zero")),
++        }
++    }
++
++    pub fn get(&mut self, key: &SessionKey) -> Option<Conversation> {
++        self.entries.get(key).cloned()
++    }
++
++    pub fn put(&mut self, key: SessionKey, conversation: Conversation) {
++        self.entries.put(key, conversation);
++    }
++
++    pub fn commit_prepared(
++        &mut self,
++        key: SessionKey,
++        observed: Option<&str>,
++        conversation: Conversation,
++    ) -> bool {
++        let current = self.entries.peek(&key).map(|c| c.session().token.as_str());
++        if current != observed {
++            return false;
++        }
++        self.entries.put(key, conversation);
++        true
++    }
++
++    pub fn forget(&mut self, key: &SessionKey) {
++        self.entries.pop(key);
++    }
++
++    pub fn replace_session(&mut self, key: &SessionKey, renewed: &str, fresh: AutoSession) -> bool {
++        match self.entries.peek_mut(key) {
++            Some(conversation) if conversation.session().token == renewed => {
++                conversation.session = TurnSession::AwaitingTurn(fresh);
++                true
++            }
++            _ => false,
++        }
++    }
++
++    pub fn due_for_keep_hot(&self, now_ms: i64) -> Vec<SessionKey> {
++        self.entries
++            .iter()
++            .filter(|(_, conversation)| needs_keep_hot(conversation, now_ms))
++            .map(|(key, _)| key.clone())
++            .collect()
++    }
++
++    pub fn peek_due(&self, key: &SessionKey, now_ms: i64) -> Option<Conversation> {
++        self.entries
++            .peek(key)
++            .filter(|conversation| needs_keep_hot(conversation, now_ms))
++            .cloned()
++    }
++
++    pub fn len(&self) -> usize {
++        self.entries.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.entries.is_empty()
++    }
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct Reserve {
++    pub session: AutoSession,
++    pub access: RenewalAccess,
++}
++
++#[derive(Default)]
++pub struct Reserves(HashMap<String, Arc<Reserve>>);
++
++impl Reserves {
++    pub fn install(&mut self, account_id: String, reserve: Reserve) {
++        self.0.insert(account_id, Arc::new(reserve));
++    }
++
++    pub fn take_fresh(&mut self, account_id: &str, now_ms: i64) -> Option<AutoSession> {
++        let reserve = self.0.remove(account_id)?;
++        is_fresh(&reserve.session, now_ms).then(|| Arc::unwrap_or_clone(reserve).session)
++    }
++
++    pub fn stale(&self, now_ms: i64) -> Vec<(String, Arc<Reserve>)> {
++        self.0
++            .iter()
++            .filter(|(_, reserve)| !is_fresh(&reserve.session, now_ms))
++            .map(|(account_id, reserve)| (account_id.clone(), reserve.clone()))
++            .collect()
++    }
++
++    /// @cc [owner:ghuntley,label:proxy] copilot-auto-reserve-current
++    /// `replace_if_current` MUST change an account's reserve only while it is still the observed
++    /// publication (the same `install`, not merely an equal session): `Some` MUST replace it with a
++    /// new publication of that session and the observed access, and `None` MUST remove it. Once the
++    /// observed reserve was taken or superseded, it MUST NOT create, replace, or remove any reserve.
++    /// It MUST return whether it changed the reserve.
++    pub fn replace_if_current(
++        &mut self,
++        account_id: &str,
++        observed: &Arc<Reserve>,
++        next: Option<AutoSession>,
++    ) -> bool {
++        let current = self.0.get(account_id);
++        if !current.is_some_and(|current| Arc::ptr_eq(current, observed)) {
++            return false;
++        }
++        match next {
++            Some(session) => {
++                let access = observed.access.clone();
++                self.install(account_id.to_string(), Reserve { session, access });
++            }
++            None => {
++                self.0.remove(account_id);
++            }
++        }
++        true
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Ticket {
++    attempts: u64,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum ListRead {
++    Fresh(Arc<Vec<ModelMeta>>),
++    Due(Ticket),
++}
++
++#[derive(Default)]
++struct ModelList {
++    models: Arc<Vec<ModelMeta>>,
++    fetched_at_ms: Option<i64>,
++    attempts: u64,
++}
++
++#[derive(Default)]
++pub struct ModelLists(HashMap<String, ModelList>);
++
++impl ModelLists {
++    pub fn read(&self, account_id: &str, now_ms: i64) -> ListRead {
++        let list = self.0.get(account_id);
++        match list.filter(|l| {
++            l.fetched_at_ms
++                .is_some_and(|at| now_ms.saturating_sub(at) < META_TTL_MS)
++        }) {
++            Some(list) => ListRead::Fresh(list.models.clone()),
++            None => ListRead::Due(Ticket {
++                attempts: list.map_or(0, |list| list.attempts),
++            }),
++        }
++    }
++
++    pub fn settled_since(&self, account_id: &str, ticket: Ticket) -> Option<Arc<Vec<ModelMeta>>> {
++        self.0
++            .get(account_id)
++            .filter(|list| list.attempts > ticket.attempts)
++            .map(|list| list.models.clone())
++    }
++
++    /// @cc [owner:ghuntley,label:proxy] copilot-auto-metadata-stale-on-error
++    /// `settle` MUST replace an account's model list, stamped `now_ms`, only with a successful fetch
++    /// (an empty list included). A failed fetch MUST keep the previous list (empty before the first
++    /// success) and its stamp. Either way it MUST return the list then held. `read` MUST be `Fresh`
++    /// exactly while the last successful fetch is younger than `META_TTL_MS`. `settled_since` MUST
++    /// return the held list for a ticket exactly when a settle happened after `read` issued it.
++    pub fn settle(
++        &mut self,
++        account_id: &str,
++        now_ms: i64,
++        fetched: Result<Vec<ModelMeta>, ()>,
++    ) -> Arc<Vec<ModelMeta>> {
++        let list = self.0.entry(account_id.to_string()).or_default();
++        list.attempts += 1;
++        if let Ok(models) = fetched {
++            list.models = Arc::new(models);
++            list.fetched_at_ms = Some(now_ms);
++        }
++        list.models.clone()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn session(expires_at_ms: Option<i64>) -> AutoSession {
++        AutoSession {
++            token: "secret-session".into(),
++            server_pick: "mai-code-2-flash".into(),
++            available_models: vec!["mai-code-2-flash".into()],
++            expires_at_ms,
++            discount: Some(0.1),
++        }
++    }
++
++    #[test]
++    fn parses_the_session_copilot_returns() {
++        let body = json!({
++            "available_models": ["mai-code-2-flash"],
++            "selected_model": "mai-code-2-flash",
++            "session_token": "eyJ.session",
++            "expires_at": 1_796_131_708,
++            "discounted_costs": {"mai-code-2-flash": 0.1}
++        });
++        let parsed = parse_session(&body).unwrap();
++        assert_eq!(parsed.token, "eyJ.session");
++        assert_eq!(parsed.server_pick, "mai-code-2-flash");
++        assert_eq!(parsed.available_models, vec!["mai-code-2-flash"]);
++        assert_eq!(parsed.expires_at_ms, Some(1_796_131_708_000));
++        assert_eq!(parsed.discount, Some(0.1));
++    }
++
++    #[test]
++    fn server_selection_wins_and_first_available_is_the_fallback() {
++        let available = vec!["b".to_string(), "c".to_string()];
++        assert_eq!(choose_model(Some("a"), &available).as_deref(), Some("a"));
++        assert_eq!(choose_model(Some(""), &available).as_deref(), Some("b"));
++        assert_eq!(choose_model(None, &available).as_deref(), Some("b"));
++        assert_eq!(choose_model(None, &[]), None);
++    }
++
++    #[test]
++    fn rejects_sessions_without_a_token_or_a_model() {
++        assert!(parse_session(&json!({"selected_model": "m"})).is_none());
++        assert!(parse_session(&json!({"session_token": " ", "selected_model": "m"})).is_none());
++        assert!(parse_session(&json!({"session_token": "t", "available_models": []})).is_none());
++        assert!(parse_session(&json!("not an object")).is_none());
++        let no_expiry = parse_session(&json!({"session_token": "t", "available_models": ["m"]}));
++        assert_eq!(no_expiry.unwrap().expires_at_ms, None);
++    }
++
++    #[test]
++    fn debug_never_prints_the_session_token() {
++        let printed = format!("{:?}", session(Some(1)));
++        assert!(!printed.contains("secret-session"), "{printed}");
++        assert!(printed.contains("mai-code-2-flash"));
++    }
++
++    #[test]
++    fn plan_reuses_until_the_refresh_margin_then_refreshes() {
++        let expires = 10 * 60 * 1000;
++        let cached = session(Some(expires));
++        assert_eq!(plan(None, 0), Plan::Acquire);
++        assert_eq!(plan(Some(&cached), 0), Plan::Reuse(cached.clone()));
++        assert_eq!(
++            plan(Some(&cached), expires - REFRESH_MARGIN_MS),
++            Plan::Refresh(cached.clone())
++        );
++        assert_eq!(
++            plan(Some(&cached), expires + 1),
++            Plan::Refresh(cached.clone())
++        );
++        let forever = session(None);
++        assert_eq!(plan(Some(&forever), i64::MAX), Plan::Reuse(forever.clone()));
++    }
++
++    #[test]
++    fn failed_refresh_falls_back_like_the_copilot_cli() {
++        let stale = session(Some(1_000));
++        assert_eq!(
++            after_failed_refresh(&stale, SessionFailure::Rejected, 0),
++            Fallback::Acquire
++        );
++        assert_eq!(
++            after_failed_refresh(&stale, SessionFailure::Unsupported, 0),
++            Fallback::Unavailable
++        );
++        assert_eq!(
++            after_failed_refresh(&stale, SessionFailure::Other, 999),
++            Fallback::Reuse
++        );
++        assert_eq!(
++            after_failed_refresh(&stale, SessionFailure::Other, 1_000),
++            Fallback::Acquire
++        );
++        assert_eq!(
++            SessionFailure::from_status(Some(401)),
++            SessionFailure::Rejected
++        );
++        assert_eq!(
++            SessionFailure::from_status(Some(404)),
++            SessionFailure::Unsupported
++        );
++        assert_eq!(
++            SessionFailure::from_status(Some(403)),
++            SessionFailure::Other
++        );
++        assert_eq!(SessionFailure::from_status(None), SessionFailure::Other);
++    }
++
++    #[test]
++    fn catalog_gains_one_auto_entry_sized_by_the_admitted_models() {
++        let model = |id: &str, context, input, output| ModelInfo {
++            id: id.into(),
++            name: id.into(),
++            context,
++            input,
++            output,
++        };
++        let admitted = vec!["gpt-5.5".to_string(), "mai-code-2-flash".to_string()];
++        let catalog = with_auto_entry(
++            vec![
++                model("gpt-5.5", 400_000, 272_000, 128_000),
++                model("mai-code-2-flash", 1_050_000, 922_000, 64_000),
++                model("gpt-3.5-turbo", 16_384, 12_288, 4_096),
++            ],
++            &admitted,
++        );
++        let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
++        assert_eq!(
++            ids,
++            vec!["auto", "gpt-3.5-turbo", "gpt-5.5", "mai-code-2-flash"]
++        );
++        let auto = &catalog[0];
++        assert_eq!(
++            (auto.context, auto.input, auto.output),
++            (400_000, 272_000, 64_000),
++            "sized by the admitted models only"
++        );
++        let shape = |models: &[ModelInfo]| -> Vec<(String, i64, i64, i64)> {
++            models
++                .iter()
++                .map(|m| (m.id.clone(), m.context, m.input, m.output))
++                .collect()
++        };
++        assert_eq!(
++            shape(&with_auto_entry(catalog.clone(), &admitted)),
++            shape(&catalog),
++            "idempotent"
++        );
++        let unlisted = with_auto_entry(
++            vec![model("gpt-5.5", 1, 1, 1)],
++            &["mai-code-2-flash".to_string()],
++        );
++        assert_eq!(
++            unlisted.len(),
++            1,
++            "no auto when no admitted model is listed"
++        );
++        assert!(with_auto_entry(Vec::new(), &admitted).is_empty());
++    }
++
++    fn meta(id: &str, vendor: &str, vision: bool, endpoints: &[&str]) -> ModelMeta {
++        ModelMeta {
++            id: id.into(),
++            vendor: vendor.into(),
++            vision,
++            endpoints: Some(endpoints.iter().map(|e| e.to_string()).collect()),
++        }
++    }
++
++    fn known() -> Vec<ModelMeta> {
++        vec![
++            meta(
++                "claude",
++                "Anthropic",
++                false,
++                &["/chat/completions", "/v1/messages"],
++            ),
++            meta(
++                "gpt-a",
++                "OpenAI",
++                false,
++                &["/chat/completions", "/responses"],
++            ),
++            meta(
++                "gpt-v",
++                "OpenAI",
++                true,
++                &["/chat/completions", "/responses"],
++            ),
++            meta("codex", "OpenAI", false, &["/responses"]),
++        ]
++    }
++
++    fn ids(models: &[&str]) -> Vec<String> {
++        models.iter().map(|m| m.to_string()).collect()
++    }
++
++    #[test]
++    fn endpoints_default_to_chat_completions() {
++        let unlisted = ModelMeta {
++            id: "old".into(),
++            vendor: "OpenAI".into(),
++            vision: false,
++            endpoints: None,
++        };
++        assert!(unlisted.serves(ListedEndpoint::ChatCompletions));
++        assert!(!unlisted.serves(ListedEndpoint::Responses));
++        assert!(known()[3].serves(ListedEndpoint::Responses));
++        assert!(!known()[3].serves(ListedEndpoint::ChatCompletions));
++        let empty = ModelMeta {
++            endpoints: Some(Vec::new()),
++            ..unlisted
++        };
++        assert!(!empty.serves(ListedEndpoint::ChatCompletions));
++        assert!(!empty.serves(ListedEndpoint::Responses));
++    }
++
++    #[test]
++    fn only_the_listed_endpoints_are_recognised() {
++        for (path, endpoint) in [
++            (
++                "/v1/chat/completions",
++                Some(ListedEndpoint::ChatCompletions),
++            ),
++            ("/chat/completions", Some(ListedEndpoint::ChatCompletions)),
++            ("/v1/responses", Some(ListedEndpoint::Responses)),
++            ("/v1/messages", None),
++            ("/v1/systemone", None),
++        ] {
++            assert_eq!(ListedEndpoint::from_path(path), endpoint, "{path}");
++        }
++    }
++
++    #[test]
++    fn parses_known_endpoints_from_the_model_list() {
++        let body = json!({"data": [
++            {"id": "gpt-a", "vendor": "OpenAI", "supported_endpoints": ["/responses"],
++             "capabilities": {"type": "chat", "supports": {"vision": true}}},
++            {"id": "embed", "capabilities": {"type": "embeddings"}},
++            {"id": "off", "policy": {"state": "disabled"}, "capabilities": {"type": "chat"}},
++            {"id": "bare"}
++        ]});
++        let parsed = parse_model_meta(&body);
++        assert_eq!(parsed.len(), 2);
++        assert_eq!(parsed[0], meta("gpt-a", "OpenAI", true, &["/responses"]));
++        assert_eq!(parsed[1].endpoints, None);
++        assert!(parse_model_meta(&json!([])).is_empty());
++    }
++
++    fn offering(model: &str, available: &[&str]) -> AutoSession {
++        AutoSession {
++            server_pick: model.into(),
++            available_models: ids(available),
++            ..session(None)
++        }
++    }
++
++    const CHAT: Option<ListedEndpoint> = Some(ListedEndpoint::ChatCompletions);
++    const RESPONSES: Option<ListedEndpoint> = Some(ListedEndpoint::Responses);
++
++    #[test]
++    fn copilots_pick_is_sent_unless_the_model_list_rules_it_out() {
++        let known = known();
++        let session = offering("gpt-a", &["claude", "gpt-a", "gpt-v", "codex"]);
++        let choose = |endpoint, image| {
++            choose_for_request(&session, None, &known, RequestNeeds::new(endpoint, image))
++        };
++        assert_eq!(choose(CHAT, false), ("gpt-a".into(), Reason::Server));
++        assert_eq!(choose(RESPONSES, false), ("gpt-a".into(), Reason::Server));
++        assert_eq!(choose(CHAT, true), ("gpt-v".into(), Reason::VisionOverride));
++
++        let chat_only = offering("claude", &["claude", "codex", "gpt-a"]);
++        assert_eq!(
++            choose_for_request(
++                &chat_only,
++                None,
++                &known,
++                RequestNeeds::new(RESPONSES, false)
++            ),
++            ("codex".into(), Reason::EndpointOverride),
++            "the first offered model that serves /responses"
++        );
++        let codex_only = offering("codex", &["codex"]);
++        assert_eq!(
++            choose_for_request(&codex_only, None, &known, RequestNeeds::new(CHAT, false)),
++            ("codex".into(), Reason::Server),
++            "nothing offered can serve: Copilot answers"
++        );
++        let unlisted = offering("brand-new", &["brand-new"]);
++        assert_eq!(
++            choose_for_request(&unlisted, None, &known, RequestNeeds::new(RESPONSES, true)),
++            ("brand-new".into(), Reason::Server),
++            "a model the list does not describe is Copilot's call"
++        );
++        assert_eq!(
++            choose_for_request(&session, None, &[], RequestNeeds::new(RESPONSES, true)),
++            ("gpt-a".into(), Reason::Server),
++            "no model list: Copilot's pick"
++        );
++    }
++
++    #[test]
++    fn an_unlisted_endpoint_rules_nothing_out_but_images_still_do() {
++        let known = known();
++        let text = RequestNeeds::new(ListedEndpoint::from_path("/v1/messages"), false);
++        let codex_pick = offering("codex", &["codex", "gpt-a"]);
++        assert_eq!(
++            choose_for_request(&codex_pick, None, &known, text),
++            ("codex".into(), Reason::Server),
++            "a responses-only pick is not ruled out by an endpoint the list cannot name"
++        );
++        let moved = offering("gpt-a", &["gpt-a", "codex", "gpt-v"]);
++        assert_eq!(
++            choose_for_request(&moved, Some("codex"), &known, text),
++            ("codex".into(), Reason::Continuity)
++        );
++        let image = RequestNeeds::new(None, true);
++        assert_eq!(
++            choose_for_request(&moved, Some("codex"), &known, image),
++            ("gpt-v".into(), Reason::VisionOverride)
++        );
++    }
++
++    #[test]
++    fn a_conversation_keeps_its_model_while_the_session_offers_it() {
++        let known = known();
++        let text = RequestNeeds::new(CHAT, false);
++        let moved = offering("gpt-v", &["gpt-v", "gpt-a"]);
++        assert_eq!(
++            choose_for_request(&moved, Some("gpt-a"), &known, text),
++            ("gpt-a".into(), Reason::Continuity)
++        );
++        assert_eq!(
++            choose_for_request(&moved, Some("gone"), &known, text),
++            ("gpt-v".into(), Reason::Server),
++            "a model the session no longer offers is dropped"
++        );
++        assert_eq!(
++            choose_for_request(&moved, Some("gpt-a"), &known, RequestNeeds::new(CHAT, true)),
++            ("gpt-v".into(), Reason::Server),
++            "continuity never overrides the image check"
++        );
++        assert_eq!(
++            choose_for_request(&moved, Some("gpt-v"), &known, text),
++            ("gpt-v".into(), Reason::Server)
++        );
++    }
++
++    fn access() -> RenewalAccess {
++        RenewalAccess {
++            api_base: "http://copilot".into(),
++            bearer: "secret-bearer".to_string().into(),
++        }
++    }
++
++    fn conversation(token: &str, expires: Option<i64>) -> Conversation {
++        let session = AutoSession {
++            token: token.into(),
++            ..session(expires)
++        };
++        Conversation::prepared(session, "gpt-a".into(), access())
++    }
++
++    #[test]
++    fn conversations_are_kept_per_account_and_conversation() {
++        let mut conversations = Conversations::with_capacity(2);
++        let a = SessionKey::new("acct", Some("conv-a"));
++        let b = SessionKey::new("acct", Some("conv-b"));
++        let unsticky = SessionKey::new("acct", None);
++        conversations.put(a.clone(), conversation("a", Some(1)));
++        conversations.put(b.clone(), conversation("b", Some(2)));
++        assert_eq!(conversations.get(&a).unwrap().session().token, "a");
++        conversations.put(unsticky.clone(), conversation("u", Some(3)));
++        assert_eq!(conversations.len(), 2, "bounded by capacity");
++        assert!(
++            conversations.get(&b).is_none(),
++            "least recently used is evicted"
++        );
++        conversations.forget(&unsticky);
++        assert!(conversations.get(&unsticky).is_none());
++    }
++
++    #[test]
++    fn a_background_renewal_is_not_a_use() {
++        let mut conversations = Conversations::with_capacity(2);
++        let a = SessionKey::new("acct", Some("a"));
++        let b = SessionKey::new("acct", Some("b"));
++        conversations.put(a.clone(), conversation("a", Some(1)));
++        conversations.put(b.clone(), conversation("b", Some(1)));
++        assert!(conversations.peek_due(&a, 0).is_some());
++        assert!(conversations.replace_session(&a, "a", session(None)));
++        conversations.put(SessionKey::new("acct", None), conversation("c", None));
++        assert!(
++            conversations.get(&a).is_none(),
++            "the renewed conversation stayed least recently used"
++        );
++        assert!(conversations.get(&b).is_some());
++    }
++
++    #[test]
++    fn debug_never_prints_a_bearer_or_a_session_token() {
++        let bearer = Bearer::from("sentinel-bearer".to_string());
++        assert_eq!(format!("{bearer:?}"), "<redacted>");
++        let access = RenewalAccess {
++            api_base: "http://copilot".into(),
++            bearer,
++        };
++        let session = AutoSession {
++            token: "sentinel-session".into(),
++            ..session(None)
++        };
++        for printed in [
++            format!("{access:?}"),
++            format!(
++                "{:?}",
++                Conversation::prepared(session.clone(), "gpt-a".into(), access.clone())
++            ),
++            format!("{:?}", Reserve { session, access }),
++        ] {
++            assert!(
++                !printed.contains("sentinel-bearer") && !printed.contains("sentinel-session"),
++                "{printed}"
++            );
++            assert!(printed.contains("bearer: <redacted>"), "{printed}");
++        }
++    }
++
++    #[test]
++    fn only_used_sessions_near_expiry_are_kept_hot() {
++        let expires = 10 * 60 * 1000;
++        let near = expires - REFRESH_MARGIN_MS;
++        let mut conversations = Conversations::default();
++        let used = SessionKey::new("acct", Some("used"));
++        let idle = SessionKey::new("acct", Some("idle"));
++        let forever = SessionKey::new("acct", Some("forever"));
++        conversations.put(used.clone(), conversation("u", Some(expires)));
++        conversations.put(idle.clone(), conversation("i", Some(expires)));
++        conversations.put(forever.clone(), conversation("f", None));
++        let renewed = |token: &str, expires| AutoSession {
++            token: token.into(),
++            ..session(Some(expires))
++        };
++        assert!(conversations.replace_session(&idle, "i", renewed("i2", expires)));
++        assert!(conversations.due_for_keep_hot(0).is_empty(), "all fresh");
++        assert_eq!(conversations.due_for_keep_hot(near), vec![used.clone()]);
++        assert_eq!(conversations.peek_due(&idle, near), None);
++        assert_eq!(conversations.peek_due(&forever, i64::MAX), None);
++
++        let later = renewed("u2", expires * 2);
++        assert!(!conversations.replace_session(&used, "stale-token", later.clone()));
++        assert!(conversations.peek_due(&used, near).is_some());
++        assert!(conversations.replace_session(&used, "u", later));
++        let after = conversations.get(&used).unwrap();
++        assert_eq!(after.session().token, "u2");
++        assert_eq!((after.model.as_str(), &after.access), ("gpt-a", &access()));
++        assert!(conversations.due_for_keep_hot(i64::MAX).is_empty());
++
++        let next_turn = Conversation::prepared(after.session().clone(), after.model, after.access);
++        conversations.put(used.clone(), next_turn);
++        assert_eq!(
++            conversations.due_for_keep_hot(expires * 2 - REFRESH_MARGIN_MS),
++            vec![used.clone()]
++        );
++        conversations.forget(&used);
++        assert!(conversations.due_for_keep_hot(i64::MAX).is_empty());
++    }
++
++    #[test]
++    fn a_session_read_before_it_was_forgotten_is_not_stored_back() {
++        let mut conversations = Conversations::default();
++        let key = SessionKey::new("acct", Some("conv"));
++        conversations.put(key.clone(), conversation("rejected", None));
++        let observed = conversations.get(&key).map(|c| c.session().token.clone());
++        conversations.forget(&key);
++        let stored = conversations.commit_prepared(
++            key.clone(),
++            observed.as_deref(),
++            conversation("rejected", None),
++        );
++        assert!(!stored);
++        assert!(conversations.get(&key).is_none(), "the rejection wins");
++        assert!(conversations.commit_prepared(key.clone(), None, conversation("new", None)));
++        assert!(!conversations.commit_prepared(key.clone(), None, conversation("other", None)));
++        assert!(conversations.commit_prepared(
++            key.clone(),
++            Some("new"),
++            conversation("next", None)
++        ));
++        assert_eq!(conversations.get(&key).unwrap().session().token, "next");
++    }
++
++    #[test]
++    fn a_renewal_settles_only_into_the_reserve_it_observed() {
++        let reserve = |token: &str, expires| Reserve {
++            session: AutoSession {
++                token: token.into(),
++                ..session(expires)
++            },
++            access: access(),
++        };
++        let mut reserves = Reserves::default();
++        reserves.install("acct".into(), reserve("same", Some(1)));
++        let (_, observed) = reserves.stale(0).pop().unwrap();
++        reserves.install("acct".into(), reserve("same", Some(1)));
++        assert!(!reserves.replace_if_current("acct", &observed, None));
++        let (_, current) = reserves
++            .stale(0)
++            .pop()
++            .expect("an equal session is another reserve");
++        let renewed = reserve("renewed", None).session;
++        assert!(reserves.replace_if_current("acct", &current, Some(renewed.clone())));
++        assert!(
++            !reserves.replace_if_current("acct", &current, None),
++            "a replay"
++        );
++        assert!(reserves.stale(i64::MAX).is_empty());
++        assert_eq!(reserves.take_fresh("acct", 0), Some(renewed));
++        assert_eq!(reserves.take_fresh("acct", 0), None);
++
++        reserves.install("acct".into(), reserve("stale", Some(1)));
++        let (_, taken) = reserves.stale(0).pop().unwrap();
++        assert_eq!(
++            reserves.take_fresh("acct", 0),
++            None,
++            "a stale reserve is dropped"
++        );
++        assert!(!reserves.replace_if_current("acct", &taken, Some(reserve("x", None).session)));
++        assert_eq!(reserves.take_fresh("acct", 0), None, "nothing was created");
++    }
++
++    #[test]
++    fn recognises_the_alias_however_it_is_written() {
++        assert!(is_auto("auto"));
++        assert!(is_auto("Auto"));
++        assert!(is_auto(" auto (high)"));
++        assert!(!is_auto("gpt-5.5"));
++        assert!(!is_auto("autocomplete"));
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 24cb20a..c4e2766 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,6 +3,7 @@ pub mod cli;
+ pub mod codex;
+ pub mod config;
+ pub mod copilot;
++pub mod copilot_auto;
+ pub mod correlation;
+ pub mod flows;
+ pub mod health;
+diff --git a/src/logging.rs b/src/logging.rs
+index f04ede4..b2aa102 100644
+--- a/src/logging.rs
++++ b/src/logging.rs
+@@ -124,6 +124,42 @@ pub fn log_overload_failover(
+     );
+ }
+ 
++pub fn log_model_resolved(
++    request_id: &str,
++    model: &str,
++    resolved: &str,
++    account_id: &str,
++    label: &str,
++) {
++    tracing::info!(
++        request_id = %request_id,
++        model = %model,
++        resolved = %resolved,
++        account = %label,
++        account_id = %truncate(account_id),
++        "request.model_resolved"
++    );
++}
++
++pub fn log_prepare_failed(
++    request_id: &str,
++    model: &str,
++    account_id: &str,
++    label: &str,
++    status: u16,
++    reason: &str,
++) {
++    tracing::warn!(
++        request_id = %request_id,
++        model = %model,
++        account = %label,
++        account_id = %truncate(account_id),
++        status = status,
++        reason = %reason,
++        "request.prepare_failed"
++    );
++}
++
+ /// `until_ms` is the absolute epoch-millisecond pool reset; `retry_after_ms` is the relative wait.
+ pub fn log_saturated(request_id: &str, until_ms: i64, now_ms: i64) {
+     tracing::warn!(
+diff --git a/src/main.rs b/src/main.rs
+index 87b7c68..d4b70b0 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -180,12 +180,8 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
+             cooldown_ms: cfg.codex_cooldown_ms,
+         }),
+     );
+-    backends.insert(
+-        models::BackendId::Copilot,
+-        Arc::new(copilot::CopilotBackend {
+-            cooldown_ms: cfg.copilot_cooldown_ms,
+-        }),
+-    );
++    let copilot = Arc::new(copilot::CopilotBackend::new(cfg.copilot_cooldown_ms));
++    backends.insert(models::BackendId::Copilot, copilot.clone());
+     backends.insert(
+         models::BackendId::Claude,
+         Arc::new(claude::ClaudeBackend {
+@@ -264,7 +260,7 @@ async fn async_serve(bind_override: Option<String>) -> Result<(), Box<dyn std::e
+         });
+     }
+ 
+-    refresh_copilot_catalogs_on_boot(&state).await;
++    refresh_copilot_catalogs_on_boot(&state, &copilot).await;
+     refresh_claude_catalogs_on_boot(&state).await;
+     refresh_identities_on_boot(&state).await;
+     {
+@@ -483,7 +479,10 @@ fn seed_catalog(
+     }
+ }
+ 
+-async fn refresh_copilot_catalogs_on_boot(state: &Arc<proxy::AppState>) {
++async fn refresh_copilot_catalogs_on_boot(
++    state: &Arc<proxy::AppState>,
++    copilot: &Arc<copilot::CopilotBackend>,
++) {
+     let accounts: Vec<models::Account> = state
+         .store
+         .list_accounts()
+@@ -507,6 +506,11 @@ async fn refresh_copilot_catalogs_on_boot(state: &Arc<proxy::AppState>) {
+                     .set_catalog(models::BackendId::Copilot, ids);
+             }
+         }
++        let copilot = copilot.clone();
++        let client = state.client.clone();
++        tokio::spawn(async move {
++            copilot.warm_up(&client, &account, &token).await;
++        });
+     }
+ }
+ 
+diff --git a/src/provider.rs b/src/provider.rs
+index b96b202..8d331c5 100644
+--- a/src/provider.rs
++++ b/src/provider.rs
+@@ -1,8 +1,29 @@
+ use crate::models::{Account, BackendId, Outcome, Surface};
+ use crate::usage::UsageDialect;
++use futures::future::BoxFuture;
+ use http::HeaderMap;
+ use serde_json::Value;
+ 
++/// Why a backend could not prepare a request for the selected account. The proxy fails the
++/// attempt over without sending it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum PrepareError {
++    /// The upstream will not serve the requested model to this account for now (for example, it
++    /// refused a model session). Only that model is cooled on the account, which keeps serving
++    /// everything else. `status` is the upstream status, and `message` is safe to show the client.
++    ModelUnavailable { status: u16, message: &'static str },
++    /// A network failure or an upstream 5xx: a transient failure for the account.
++    Transient { message: &'static str },
++}
++
++impl PrepareError {
++    pub fn message(&self) -> &'static str {
++        match self {
++            Self::ModelUnavailable { message, .. } | Self::Transient { message } => message,
++        }
++    }
++}
++
+ pub trait Backend: Send + Sync {
+     fn id(&self) -> BackendId;
+ 
+@@ -31,6 +52,30 @@ pub trait Backend: Send + Sync {
+ 
+     fn prepare_body(&self, _body: &mut Value) {}
+ 
++    /// Prepares an attempt for the selected account, after its headers are injected and before it
++    /// is sent. A backend that serves a model alias resolves it here: it rewrites the body's model
++    /// and adds the headers the alias needs, and returns the concrete model. Bodies forwarded
++    /// verbatim are sent as the client wrote them, whatever this changes. By default nothing
++    /// changes.
++    #[allow(clippy::too_many_arguments)]
++    fn prepare_request<'a>(
++        &'a self,
++        _client: &'a reqwest::Client,
++        _account: &'a Account,
++        _token: &'a str,
++        _endpoint: &'a str,
++        _sticky: Option<&'a str>,
++        _body: &'a mut Value,
++        _headers: &'a mut HeaderMap,
++    ) -> BoxFuture<'a, Result<Option<String>, PrepareError>> {
++        Box::pin(async { Ok(None) })
++    }
++
++    /// Told when the upstream rejected an attempt's credential (401 or 403), before the proxy
++    /// refreshes the token and retries, so a backend can drop request state it keeps for the
++    /// account and conversation.
++    fn request_rejected(&self, _account: &Account, _sticky: Option<&str>) {}
++
+     fn auto_stream_usage(&self, _path: &str, _body: &mut Value) -> bool {
+         false
+     }
+diff --git a/src/proxy.rs b/src/proxy.rs
+index b4ada0a..0752e83 100644
+--- a/src/proxy.rs
++++ b/src/proxy.rs
+@@ -1,7 +1,7 @@
+ use crate::logging;
+ use crate::models::{AccountStatus, BackendId, Outcome, RequestLogEntry, Surface, now_ms};
+ use crate::pool::{Decision, PoolCore, SelectError, Selection};
+-use crate::provider::BackendMap;
++use crate::provider::{BackendMap, PrepareError};
+ use crate::store::Store;
+ use crate::store::{UpstreamEvent, UsageRecord};
+ use crate::tokens::TokenManager;
+@@ -661,7 +661,8 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
+ /// the next account tried. Upstream error bodies MUST be preserved and
+ /// returned when every attempt fails (or a 503 `pool_exhausted` error when no upstream response
+ /// was ever received). An upstream 401 or 403 MUST trigger exactly one forced token refresh and one
+-/// same-account retry per request. A second 401 or 403 MUST be classified through the backend's
++/// same-account retry per request, and the backend MUST be told (`request_rejected`) before the
++/// refresh, so the retry prepares afresh. A second 401 or 403 MUST be classified through the backend's
+ /// `classify_endpoint`: it yields `AuthFailed` (the account is marked `auth_error`) unless the
+ /// backend scopes the rejection to the requested model, in which case only that model MUST be
+ /// cooled on the account. A failed refresh MUST classify the account `AuthFailed`. Either way the
+@@ -672,7 +673,7 @@ async fn attempt_account(
+     endpoint: &str,
+     target: &str,
+     surface: Surface,
+-    model: &str,
++    requested: &str,
+     sticky: Option<&str>,
+     selection: &Selection,
+     body_bytes: axum::body::Bytes,
+@@ -749,6 +750,30 @@ async fn attempt_account(
+         client_headers,
+         &mut headers,
+     );
++    let resolved = match prepare_attempt(
++        state,
++        &*backend,
++        request_id,
++        endpoint,
++        requested,
++        sticky,
++        selection,
++        &account,
++        &token,
++        &mut outbound_body,
++        &mut headers,
++        started,
++        started_ms,
++    )
++    .await
++    {
++        Ok(resolved) => resolved,
++        Err(passthrough) => {
++            drop(guard);
++            return Attempt::Failover(Some(passthrough));
++        }
++    };
++    let model = resolved.as_deref().unwrap_or(requested);
+     let fallback_body = outbound_body.clone();
+     let auto_usage = !state
+         .stream_usage_unsupported
+@@ -891,6 +916,7 @@ async fn attempt_account(
+             record.output_tokens = Some(counts.output_tokens);
+         }
+         persist_usage(&state.store, &record);
++        backend.request_rejected(&account, sticky);
+         match state.tokens.force_refresh(&selection.account_id).await {
+             Ok(_) => {
+                 report_outcome(state, &selection.account_id, Outcome::Transient);
+@@ -953,11 +979,11 @@ async fn attempt_account(
+             now_ms(),
+         );
+         if let Outcome::ModelQuotaExhausted { until_ms } = outcome {
+-            state
+-                .pool
+-                .lock()
+-                .unwrap()
+-                .report_model_quota(&selection.account_id, &model, until_ms);
++            state.pool.lock().unwrap().report_model_quota(
++                &selection.account_id,
++                requested,
++                until_ms,
++            );
+             let mut event = event_for(&record, "quota_cooling", "http", record.error_code.clone());
+             event.until_ms = Some(until_ms);
+             state.store.insert_upstream_event(&event);
+@@ -965,7 +991,7 @@ async fn attempt_account(
+                 &selection.account_id,
+                 label,
+                 "model_cooling",
+-                &format!("{model} until {until_ms}"),
++                &format!("{requested} until {until_ms}"),
+             );
+         }
+         if let Some(new_status) = {
+@@ -1162,6 +1188,111 @@ async fn attempt_account(
+     }
+ }
+ 
++/// @cc [owner:ghuntley,label:proxy] prepare-before-send
++/// Each attempt MUST let the selected backend `prepare_request` after its headers are injected and
++/// before the upstream request is sent, and MUST send the body and headers as prepared (a verbatim
++/// body still travels byte for byte). A `ModelUnavailable` failure MUST cool only the requested
++/// model on the account for the backend's default cooldown, and a `Transient` failure MUST report a
++/// transient outcome. Either way the attempt MUST record a usage row under the requested model and
++/// fail over without sending the request, with a 502 `upstream_prepare_failed` as its upstream
++/// response (`failover-bounded-by-accounts`). When the backend resolves the model, the attempt's
++/// usage rows, logs, and request ring buffer entry MUST name the resolved model, while model
++/// cooldowns MUST stay keyed on the requested one.
++#[allow(clippy::too_many_arguments)]
++async fn prepare_attempt(
++    state: &Arc<AppState>,
++    backend: &dyn crate::provider::Backend,
++    request_id: &str,
++    endpoint: &str,
++    model: &str,
++    sticky: Option<&str>,
++    selection: &Selection,
++    account: &crate::models::Account,
++    token: &str,
++    body: &mut Value,
++    headers: &mut HeaderMap,
++    started: Instant,
++    started_ms: i64,
++) -> Result<Option<String>, Response> {
++    let error = match backend
++        .prepare_request(
++            &state.client,
++            account,
++            token,
++            endpoint,
++            sticky,
++            body,
++            headers,
++        )
++        .await
++    {
++        Ok(Some(resolved)) => {
++            logging::log_model_resolved(
++                request_id,
++                model,
++                &resolved,
++                &selection.account_id,
++                &account.label,
++            );
++            return Ok(Some(resolved));
++        }
++        Ok(None) => return Ok(None),
++        Err(error) => error,
++    };
++    let status = match &error {
++        PrepareError::ModelUnavailable { status, .. } => *status,
++        PrepareError::Transient { .. } => 0,
++    };
++    logging::log_prepare_failed(
++        request_id,
++        model,
++        &selection.account_id,
++        &account.label,
++        status,
++        error.message(),
++    );
++    let mut record = usage_record(
++        request_id, endpoint, model, sticky, selection, account, status, started_ms,
++    );
++    record.error_code = Some("prepare_failed".into());
++    persist_usage(&state.store, &record);
++    match error {
++        PrepareError::ModelUnavailable { .. } => {
++            let until_ms = now_ms().saturating_add(backend.default_cooldown_ms());
++            state
++                .pool
++                .lock()
++                .unwrap()
++                .report_model_quota(&selection.account_id, model, until_ms);
++            logging::log_account_state(
++                &selection.account_id,
++                Some(&account.label),
++                "model_cooling",
++                &format!("{model} until {until_ms}"),
++            );
++        }
++        PrepareError::Transient { .. } => {
++            report_outcome(state, &selection.account_id, Outcome::Transient);
++        }
++    }
++    push_log(
++        state,
++        request_id,
++        model,
++        Some(selection.backend.as_str().to_string()),
++        Some(selection.account_id.clone()),
++        Some(account.label.clone()),
++        sticky.unwrap_or("none"),
++        status,
++        started.elapsed().as_millis() as u64,
++    );
++    Err(error_response(
++        StatusCode::BAD_GATEWAY,
++        error.message(),
++        "upstream_prepare_failed",
++    ))
++}
++
+ /// @cc [owner:ghuntley,label:proxy] pre-output-hold-bounded
+ /// `hold_until_output` MUST buffer upstream chunks (fed to the tap, in order) only until the tap
+ /// sees model output or a terminal event, the stream ends or errors, `PRE_OUTPUT_HOLD` elapses,
+diff --git a/tests/e2e.rs b/tests/e2e.rs
+index 405f4a3..a0f94e0 100644
+--- a/tests/e2e.rs
++++ b/tests/e2e.rs
+@@ -30,6 +30,166 @@ struct MockState {
+     forbidden: std::collections::HashMap<String, u32>,
+     /// System One requests as received: (path, bearer, raw body).
+     systemone: VecDeque<(String, String, String)>,
++    model_sessions: VecDeque<SessionPost>,
++    auto_requests: VecDeque<AutoSend>,
++}
++
++#[derive(Clone, Debug)]
++struct Issuance {
++    token: String,
++    selected_model: String,
++    offered: Vec<String>,
++}
++
++#[derive(Clone, Debug)]
++struct SessionPost {
++    bearer: String,
++    posted_token: Option<String>,
++    body: String,
++    issued: Option<Issuance>,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++struct AutoSend {
++    bearer: String,
++    path: String,
++    model: String,
++    session_token: Option<String>,
++}
++
++fn auto_models_fixture() -> serde_json::Value {
++    let entry = |id: &str, context: i64, output: i64| {
++        let (vendor, endpoints, vision) = match id {
++            "gpt-auto-alt" => (
++                "Anthropic",
++                vec!["/chat/completions", "/v1/messages"],
++                false,
++            ),
++            "gpt-auto-vision" => ("OpenAI", vec!["/chat/completions", "/responses"], true),
++            "gpt-tiny" => ("OpenAI", vec!["/chat/completions"], false),
++            _ => ("OpenAI", vec!["/chat/completions", "/responses"], false),
++        };
++        serde_json::json!({
++            "id": id,
++            "name": id,
++            "vendor": vendor,
++            "supported_endpoints": endpoints,
++            "capabilities": {
++                "type": "chat",
++                "supports": {"tool_calls": true, "vision": vision},
++                "limits": {
++                    "max_context_window_tokens": context,
++                    "max_prompt_tokens": context,
++                    "max_output_tokens": output
++                }
++            }
++        })
++    };
++    serde_json::json!({"data": [
++        entry("gpt-tiny", 16_384, 4_096),
++        entry("gpt-auto-pick", 400_000, 128_000),
++        entry("gpt-auto-alt", 1_000_000, 64_000),
++        entry("gpt-auto-vision", 1_000_000, 128_000),
++    ]})
++}
++
++fn mock_model_session(
++    state: &Mutex<MockState>,
++    bearer: &str,
++    session: Option<String>,
++    body: &str,
++) -> Response {
++    let text = |status: axum::http::StatusCode, message: &str| {
++        (
++            status,
++            [(
++                axum::http::header::CONTENT_TYPE,
++                "text/plain; charset=utf-8".to_string(),
++            )],
++            message.to_string(),
++        )
++            .into_response()
++    };
++    let mut mock = state.lock().unwrap();
++    let issued: Vec<String> = mock
++        .model_sessions
++        .iter()
++        .filter(|post| post.bearer == bearer)
++        .filter_map(|post| post.issued.as_ref().map(|issued| issued.token.clone()))
++        .collect();
++    mock.model_sessions.push_back(SessionPost {
++        bearer: bearer.to_string(),
++        posted_token: session.clone(),
++        body: body.to_string(),
++        issued: None,
++    });
++    if bearer.starts_with("auto-unsup-") {
++        return text(axum::http::StatusCode::NOT_FOUND, "404 page not found");
++    }
++    match &session {
++        Some(token) => {
++            if !issued.contains(token) || !body.is_empty() {
++                return text(
++                    axum::http::StatusCode::UNAUTHORIZED,
++                    "Invalid session token",
++                );
++            }
++        }
++        None => {
++            let hint = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
++            if hint != serde_json::json!({"auto_mode": {"model_hints": ["auto"]}}) {
++                return text(axum::http::StatusCode::BAD_REQUEST, "Bad Request");
++            }
++        }
++    }
++    let n = issued.len() + 1;
++    let lifetime_secs = if bearer.starts_with("auto-short-") {
++        60
++    } else if bearer.starts_with("auto-edge-") && n == 1 {
++        302
++    } else {
++        3600
++    };
++    let available: &[&str] = if ["auto-pick-", "auto-chatonly-"]
++        .iter()
++        .any(|prefix| bearer.starts_with(prefix))
++    {
++        &["gpt-auto-alt", "gpt-auto-pick", "gpt-auto-vision"]
++    } else {
++        &["gpt-auto-pick", "gpt-auto-alt"]
++    };
++    let selected = if bearer.starts_with("auto-chatonly-")
++        || (bearer.contains("drift") && session.is_some())
++    {
++        "gpt-auto-alt"
++    } else {
++        "gpt-auto-pick"
++    };
++    let issuance = Issuance {
++        token: format!("sess-{bearer}-{n}"),
++        selected_model: selected.to_string(),
++        offered: available.iter().map(|model| model.to_string()).collect(),
++    };
++    let reply = serde_json::json!({
++        "available_models": issuance.offered,
++        "selected_model": issuance.selected_model,
++        "session_token": issuance.token,
++        "expires_at": now_ms() / 1000 + lifetime_secs,
++        "discounted_costs": {"gpt-auto-pick": 0.1, "gpt-auto-alt": 0.1}
++    });
++    mock.model_sessions
++        .back_mut()
++        .expect("recorded above")
++        .issued = Some(issuance);
++    (
++        axum::http::StatusCode::OK,
++        [(
++            axum::http::header::CONTENT_TYPE,
++            "application/json".to_string(),
++        )],
++        reply.to_string(),
++    )
++        .into_response()
+ }
+ 
+ async fn mock_responses(
+@@ -58,6 +218,54 @@ async fn mock_responses(
+             .into_response();
+     }
+ 
++    let session_token = headers
++        .get("copilot-session-token")
++        .and_then(|v| v.to_str().ok())
++        .map(str::to_string);
++    if uri.path().ends_with("/models/session") {
++        return mock_model_session(&state, &bearer, session_token, &body);
++    }
++    if uri.path() == "/models" && bearer.starts_with("auto-") {
++        return axum::Json(auto_models_fixture()).into_response();
++    }
++    if bearer.starts_with("auto-") {
++        let model = serde_json::from_str::<serde_json::Value>(&body)
++            .ok()
++            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
++            .unwrap_or_default();
++        state.lock().unwrap().auto_requests.push_back(AutoSend {
++            bearer: bearer.clone(),
++            path: uri.path().to_string(),
++            model: model.clone(),
++            session_token: session_token.clone(),
++        });
++        let plain = |status: axum::http::StatusCode, message: &str| {
++            (
++                status,
++                [(
++                    axum::http::header::CONTENT_TYPE,
++                    "text/plain; charset=utf-8".to_string(),
++                )],
++                message.to_string(),
++            )
++                .into_response()
++        };
++        if model == "auto" {
++            return plain(
++                axum::http::StatusCode::BAD_REQUEST,
++                r#"{"error":{"message":"The requested model is not supported.","code":"model_not_supported"}}"#,
++            );
++        }
++        if bearer.starts_with("auto-revoke-")
++            && session_token.as_deref() == Some(format!("sess-{bearer}-1").as_str())
++        {
++            return plain(
++                axum::http::StatusCode::UNAUTHORIZED,
++                "Invalid auto-mode selector",
++            );
++        }
++    }
++
+     let remaining = state
+         .lock()
+         .unwrap()
+@@ -438,12 +646,25 @@ fn model(id: &str) -> ModelInfo {
+ async fn spawn_app(
+     store: Arc<Store>,
+     cooldown_ms: i64,
++) -> (String, Arc<Mutex<VecDeque<RequestLogEntry>>>) {
++    spawn_app_with_copilot(
++        store,
++        cooldown_ms,
++        Arc::new(CopilotBackend::new(cooldown_ms)),
++    )
++    .await
++}
++
++async fn spawn_app_with_copilot(
++    store: Arc<Store>,
++    cooldown_ms: i64,
++    copilot: Arc<CopilotBackend>,
+ ) -> (String, Arc<Mutex<VecDeque<RequestLogEntry>>>) {
+     let client = reqwest::Client::new();
+     let tokens = Arc::new(TokenManager::new(store.clone(), client.clone()));
+     let mut backends: BackendMap = std::collections::HashMap::new();
+     backends.insert(BackendId::Codex, Arc::new(CodexBackend { cooldown_ms }));
+-    backends.insert(BackendId::Copilot, Arc::new(CopilotBackend { cooldown_ms }));
++    backends.insert(BackendId::Copilot, copilot);
+     backends.insert(BackendId::Claude, Arc::new(ClaudeBackend { cooldown_ms }));
+     let core = PoolCore::new(&store, backend_surfaces(&backends));
+     let pool = Arc::new(Mutex::new(core));
+@@ -1732,3 +1953,442 @@ async fn e2e_systemone_refusal_keeps_account_serving_chat() {
+     let body: serde_json::Value = chat.json().await.unwrap();
+     assert_eq!(body["account"], "so-deny-1");
+ }
++
++fn auto_catalog(store: &Store, models: &[&str]) {
++    let mut listed: Vec<ModelInfo> = models.iter().map(|m| model(m)).collect();
++    listed.push(model("gpt-auto-pick"));
++    let catalog = underclass::copilot_auto::with_auto_entry(listed, &["gpt-auto-pick".to_string()]);
++    store.set_catalog(BackendId::Copilot, &catalog);
++}
++
++async fn post_json(base: &str, route: &str, body: serde_json::Value) -> reqwest::Response {
++    reqwest::Client::new()
++        .post(format!("{base}{route}"))
++        .header("Authorization", "Bearer test-key")
++        .json(&body)
++        .send()
++        .await
++        .unwrap()
++}
++
++fn model_sessions(mock: &Mutex<MockState>, bearer: &str) -> Vec<SessionPost> {
++    mock.lock()
++        .unwrap()
++        .model_sessions
++        .iter()
++        .filter(|post| post.bearer == bearer)
++        .cloned()
++        .collect()
++}
++
++fn auto_requests(mock: &Mutex<MockState>, bearer: &str) -> Vec<AutoSend> {
++    mock.lock()
++        .unwrap()
++        .auto_requests
++        .iter()
++        .filter(|send| send.bearer == bearer)
++        .cloned()
++        .collect()
++}
++
++const ACQUIRE_BODY: &str = r#"{"auto_mode":{"model_hints":["auto"]}}"#;
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_auto_resolves_through_a_copilot_model_session() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    store.set_catalog(BackendId::Codex, &[model("gpt-auto-codex")]);
++    auto_catalog(&store, &["gpt-auto-co"]);
++    store.upsert_account(&codex_account("codex-auto", "tok-auto-codex"));
++    store.upsert_account(&copilot_account("copilot-auto", "auto-main-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++
++    let chat = |conversation: &str, model: &str| {
++        serde_json::json!({
++            "model": model,
++            "prompt_cache_key": conversation,
++            "messages": [{"role": "user", "content": "hi"}]
++        })
++    };
++    for body in [chat("conv-a", "auto"), chat("conv-a", "Auto")] {
++        let response = post_json(&base, "/v1/chat/completions", body).await;
++        assert_eq!(response.status(), 200);
++        let body: serde_json::Value = response.json().await.unwrap();
++        assert_eq!(body["account"], "auto-main-1", "auto is served by Copilot");
++    }
++    let response = post_json(
++        &base,
++        "/v1/responses",
++        serde_json::json!({"model": "auto", "prompt_cache_key": "conv-b", "input": "hi"}),
++    )
++    .await;
++    assert_eq!(response.status(), 200);
++    let response = post_json(&base, "/v1/chat/completions", chat("conv-a", "gpt-auto-co")).await;
++    assert_eq!(response.status(), 200);
++
++    let sent = auto_requests(mock, "auto-main-1");
++    assert_eq!(sent.len(), 4, "{sent:?}");
++    assert_eq!(sent[0].model, "gpt-auto-pick", "Copilot's pick");
++    assert_eq!(
++        sent[0].session_token, sent[1].session_token,
++        "one session per conversation"
++    );
++    assert!(sent[0].session_token.is_some());
++    assert_eq!(sent[2].path, "/responses");
++    assert_eq!(sent[2].model, "gpt-auto-pick");
++    assert!(
++        sent[2].session_token.is_some() && sent[2].session_token != sent[0].session_token,
++        "another conversation, another session"
++    );
++    assert_eq!(
++        sent[3],
++        AutoSend {
++            bearer: "auto-main-1".into(),
++            path: "/chat/completions".into(),
++            model: "gpt-auto-co".into(),
++            session_token: None,
++        }
++    );
++    for post in model_sessions(mock, "auto-main-1") {
++        assert_eq!(
++            post.posted_token, None,
++            "fresh sessions are never refreshed"
++        );
++        assert_eq!(post.body, ACQUIRE_BODY);
++    }
++
++    let rows = wait_for_rows(&store, 4).await;
++    let models: Vec<&str> = rows.iter().map(|row| row.model.as_str()).collect();
++    assert_eq!(
++        models.iter().filter(|m| **m == "gpt-auto-pick").count(),
++        3,
++        "auto requests are accounted under the model that answered: {models:?}"
++    );
++    assert!(!models.contains(&"auto"), "{models:?}");
++    for row in rows.iter().filter(|row| row.model == "gpt-auto-pick") {
++        assert_eq!(row.backend, "copilot");
++        assert_eq!(row.status, 200);
++        assert_eq!(row.input_tokens, Some(11), "{row:?}");
++    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_auto_sends_copilots_pick_unless_it_cannot_serve() {
++    let mock = mock_upstream();
++    let text = |conversation: &str| {
++        serde_json::json!({
++            "model": "auto", "prompt_cache_key": conversation,
++            "messages": [{"role": "user", "content": "hi"}]
++        })
++    };
++    let responses = |conversation: &str| serde_json::json!({"model": "auto", "prompt_cache_key": conversation, "input": "hi"});
++    let image = serde_json::json!({
++        "model": "auto", "prompt_cache_key": "pick-image",
++        "messages": [{"role": "user", "content": [
++            {"type": "text", "text": "what is this?"},
++            {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}}
++        ]}]
++    });
++    let cases = [
++        (
++            "auto-pick-1",
++            vec![
++                ("/v1/chat/completions", text("pick-text")),
++                ("/v1/responses", responses("pick-resp")),
++                ("/v1/chat/completions", image),
++            ],
++            vec!["gpt-auto-pick", "gpt-auto-pick", "gpt-auto-vision"],
++        ),
++        (
++            "auto-chatonly-1",
++            vec![
++                ("/v1/chat/completions", text("chatonly-text")),
++                ("/v1/responses", responses("chatonly-resp")),
++            ],
++            vec!["gpt-auto-alt", "gpt-auto-pick"],
++        ),
++    ];
++    for (bearer, requests, expected) in cases {
++        let store = Arc::new(Store::in_memory().unwrap());
++        auto_catalog(&store, &[]);
++        store.upsert_account(&copilot_account(&format!("copilot-{bearer}"), bearer));
++        let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++        for (route, body) in requests {
++            assert_eq!(post_json(&base, route, body).await.status(), 200, "{route}");
++        }
++        let models: Vec<String> = auto_requests(mock, bearer)
++            .into_iter()
++            .map(|send| send.model)
++            .collect();
++        assert_eq!(models, expected, "{bearer}");
++    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_auto_concurrent_requests_share_one_session() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    auto_catalog(&store, &[]);
++    store.upsert_account(&copilot_account("copilot-burst", "auto-burst-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++    let requests = (0..5).map(|_| {
++        post_json(
++            &base,
++            "/v1/chat/completions",
++            serde_json::json!({
++                "model": "auto", "prompt_cache_key": "burst-conv",
++                "messages": [{"role": "user", "content": "hi"}]
++            }),
++        )
++    });
++    for response in futures::future::join_all(requests).await {
++        assert_eq!(response.status(), 200);
++    }
++    let sessions: BTreeSet<Option<String>> = auto_requests(mock, "auto-burst-1")
++        .into_iter()
++        .map(|send| send.session_token)
++        .collect();
++    assert_eq!(sessions.len(), 1, "one shared session: {sessions:?}");
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_auto_refresh_posts_the_token_back_and_keeps_the_model() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    auto_catalog(&store, &[]);
++    store.upsert_account(&copilot_account("copilot-drift", "auto-short-drift-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++    for _ in 0..2 {
++        let response = post_json(
++            &base,
++            "/v1/chat/completions",
++            serde_json::json!({
++                "model": "auto", "prompt_cache_key": "conv-drift",
++                "messages": [{"role": "user", "content": "hi"}]
++            }),
++        )
++        .await;
++        assert_eq!(response.status(), 200);
++    }
++    let sent = auto_requests(mock, "auto-short-drift-1");
++    assert_eq!(sent.len(), 2, "{sent:?}");
++    let first = sent[0].session_token.as_deref().expect("a session token");
++    let posts = model_sessions(mock, "auto-short-drift-1");
++    let post_back = posts
++        .iter()
++        .find(|post| post.posted_token.as_deref() == Some(first))
++        .expect("the stale token was posted back");
++    assert!(post_back.body.is_empty(), "posted back without a body");
++    let refreshed = post_back
++        .issued
++        .as_ref()
++        .expect("the post-back issued a session");
++    assert_ne!(refreshed.token, first);
++    assert_eq!(
++        sent[1].session_token.as_deref(),
++        Some(refreshed.token.as_str()),
++        "the second turn sent the session the post-back issued"
++    );
++    assert_eq!(refreshed.selected_model, "gpt-auto-alt");
++    assert!(refreshed.offered.contains(&sent[0].model));
++    assert_eq!(sent[1].path, "/chat/completions");
++    let catalog = auto_models_fixture();
++    let alt = catalog["data"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|model| model["id"] == refreshed.selected_model.as_str())
++        .expect("the refreshed pick is in the model list");
++    assert!(
++        alt["supported_endpoints"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .any(|endpoint| endpoint.as_str() == Some(sent[1].path.as_str())),
++        "the refreshed pick serves the second turn's endpoint"
++    );
++    assert_eq!(sent[0].model, "gpt-auto-pick");
++    assert_eq!(
++        sent[1].model, sent[0].model,
++        "the conversation kept its model"
++    );
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_auto_reserve_and_keep_hot() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    auto_catalog(&store, &[]);
++    let account = copilot_account("copilot-edge", "auto-edge-1");
++    store.upsert_account(&account);
++    let copilot = Arc::new(CopilotBackend::with_keep_hot(
++        60_000,
++        std::time::Duration::from_millis(50),
++    ));
++    copilot
++        .warm_up(&reqwest::Client::new(), &account, "auto-edge-1")
++        .await;
++    assert_eq!(model_sessions(mock, "auto-edge-1").len(), 1, "the reserve");
++    let (base, _logs) = spawn_app_with_copilot(store.clone(), 60_000, copilot).await;
++    let ask = || {
++        post_json(
++            &base,
++            "/v1/chat/completions",
++            serde_json::json!({
++                "model": "auto", "prompt_cache_key": "edge-conv",
++                "messages": [{"role": "user", "content": "hi"}]
++            }),
++        )
++    };
++    assert_eq!(ask().await.status(), 200);
++    let first = auto_requests(mock, "auto-edge-1")[0].session_token.clone();
++    assert_eq!(
++        first.as_deref(),
++        Some("sess-auto-edge-1-1"),
++        "the new conversation used the reserve"
++    );
++    tokio::time::sleep(std::time::Duration::from_millis(2_300)).await;
++    let before = model_sessions(mock, "auto-edge-1");
++    assert!(
++        before
++            .iter()
++            .any(|post| post.posted_token == first && post.body.is_empty()),
++        "keep-hot posted the used token back: {before:?}"
++    );
++    assert_eq!(ask().await.status(), 200);
++    let sent = auto_requests(mock, "auto-edge-1");
++    assert_ne!(
++        sent[1].session_token, first,
++        "the refreshed session was used"
++    );
++    assert_eq!(
++        model_sessions(mock, "auto-edge-1").len(),
++        before.len(),
++        "the request did not wait for a session"
++    );
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_auto_session_rejected_by_copilot_is_replaced() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    auto_catalog(&store, &["gpt-auto-co"]);
++    store.upsert_account(&codex_account(
++        "codex-second-attempt",
++        "tok-auto-revoke-codex",
++    ));
++    store.upsert_account(&copilot_account("copilot-revoke", "auto-revoke-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++
++    let response = post_json(
++        &base,
++        "/v1/chat/completions",
++        serde_json::json!({
++            "model": "auto",
++            "prompt_cache_key": "conv-revoke",
++            "messages": [{"role": "user", "content": "hi"}]
++        }),
++    )
++    .await;
++    assert_eq!(response.status(), 200);
++    let body: serde_json::Value = response.json().await.unwrap();
++    assert_eq!(body["account"], "auto-revoke-1");
++    let sessions: Vec<Option<String>> = auto_requests(mock, "auto-revoke-1")
++        .into_iter()
++        .map(|send| send.session_token)
++        .collect();
++    assert_eq!(sessions.len(), 2);
++    assert_eq!(sessions[0].as_deref(), Some("sess-auto-revoke-1-1"));
++    assert!(
++        sessions[1].is_some() && sessions[1] != sessions[0],
++        "the refused session is replaced, not resent: {sessions:?}"
++    );
++    assert_eq!(
++        store.get_account("copilot-revoke").unwrap().status,
++        AccountStatus::Healthy
++    );
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_auto_unavailable_cools_only_auto() {
++    let mock = mock_upstream();
++    let store = Arc::new(Store::in_memory().unwrap());
++    auto_catalog(&store, &["gpt-unsup-chat"]);
++    store.upsert_account(&codex_account("codex-unsup", "tok-auto-unsup-codex"));
++    store.upsert_account(&copilot_account("copilot-unsup", "auto-unsup-1"));
++    let (base, _logs) = spawn_app(store.clone(), 60_000).await;
++
++    let response = post_json(
++        &base,
++        "/v1/chat/completions",
++        serde_json::json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]}),
++    )
++    .await;
++    assert_eq!(
++        response.status(),
++        429,
++        "auto is cooling on every account that serves it"
++    );
++    assert!(!model_sessions(mock, "auto-unsup-1").is_empty());
++    assert!(
++        auto_requests(mock, "auto-unsup-1").is_empty(),
++        "nothing is sent upstream without a session"
++    );
++    assert_eq!(
++        store.get_account("copilot-unsup").unwrap().status,
++        AccountStatus::Healthy,
++        "a missing auto mode must not mark the account auth_error"
++    );
++
++    let response = post_json(
++        &base,
++        "/v1/chat/completions",
++        serde_json::json!({"model": "gpt-unsup-chat", "messages": [{"role": "user", "content": "hi"}]}),
++    )
++    .await;
++    assert_eq!(response.status(), 200, "the account still serves chat");
++    let body: serde_json::Value = response.json().await.unwrap();
++    assert_eq!(body["account"], "auto-unsup-1");
++
++    let rows = wait_for_rows(&store, 2).await;
++    let refused = rows
++        .iter()
++        .find(|row| row.model == "auto")
++        .expect("the refused attempt is recorded");
++    assert_eq!(refused.status, 404);
++    assert_eq!(refused.error_code.as_deref(), Some("prepare_failed"));
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn e2e_catalog_offers_auto_only_with_a_model_session() {
++    let _mock = mock_upstream();
++    let client = reqwest::Client::new();
++    let granted = copilot_account("copilot-catalog", "auto-catalog-1");
++    let catalog = underclass::copilot::fetch_catalog(&client, &granted, "auto-catalog-1")
++        .await
++        .unwrap();
++    let auto = catalog
++        .iter()
++        .find(|m| m.id == "auto")
++        .expect("auto is listed");
++    assert_eq!(
++        (auto.context, auto.input, auto.output),
++        (400_000, 400_000, 64_000)
++    );
++    assert_eq!(
++        catalog.len(),
++        5,
++        "{:?}",
++        catalog.iter().map(|m| &m.id).collect::<Vec<_>>()
++    );
++
++    let refused = copilot_account("copilot-catalog-unsup", "auto-unsup-catalog");
++    let catalog = underclass::copilot::fetch_catalog(&client, &refused, "auto-unsup-catalog")
++        .await
++        .unwrap();
++    assert!(
++        catalog.iter().all(|m| m.id != "auto"),
++        "no session, no auto"
++    );
++    assert_eq!(catalog.len(), 4);
++}
+diff --git a/tests/properties.rs b/tests/properties.rs
+index d174679..a017640 100644
+--- a/tests/properties.rs
++++ b/tests/properties.rs
+@@ -1,10 +1,16 @@
+ use hegel::TestCase;
+ use hegel::generators as gs;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
++use std::sync::Arc;
+ use underclass::claude::ClaudeBackend;
+ use underclass::codex::CodexBackend;
+ use underclass::copilot::CopilotBackend;
+-use underclass::models::{Account, AccountStatus, BackendId, Outcome, Surface};
++use underclass::copilot_auto::{
++    self, AutoSession, Conversation, Conversations, Fallback, ListRead, ListedEndpoint, ModelLists,
++    ModelMeta, Plan, Reason, RenewalAccess, RequestNeeds, Reserve, Reserves, SessionFailure,
++    SessionKey,
++};
++use underclass::models::{Account, AccountStatus, BackendId, ModelInfo, Outcome, Surface};
+ use underclass::pool::{PoolCore, SelectError};
+ use underclass::provider::Backend;
+ use underclass::resets::{
+@@ -1063,7 +1069,7 @@ fn test_surface_partition_never_crosses_protocols(tc: TestCase) {
+         ),
+         (
+             BackendId::Copilot,
+-            CopilotBackend { cooldown_ms: 1 }.surfaces().to_vec(),
++            CopilotBackend::new(1).surfaces().to_vec(),
+         ),
+         (
+             BackendId::Claude,
+@@ -1155,3 +1161,659 @@ fn test_model_cooldown_scopes_one_model(tc: TestCase) {
+         "the cooldown expires on its own"
+     );
+ }
++
++fn auto_session(expires_at_ms: Option<i64>) -> AutoSession {
++    AutoSession {
++        token: "session".into(),
++        server_pick: "model".into(),
++        available_models: vec!["model".into()],
++        expires_at_ms,
++        discount: None,
++    }
++}
++
++fn draw_expiry(tc: &TestCase) -> Option<i64> {
++    tc.draw(gs::booleans()).then(|| {
++        tc.draw(
++            gs::integers::<i64>()
++                .min_value(-10_000_000)
++                .max_value(10_000_000),
++        )
++    })
++}
++
++#[hegel::test]
++fn test_copilot_auto_plan_reuses_only_fresh_sessions(tc: TestCase) {
++    let now: i64 = tc.draw(
++        gs::integers::<i64>()
++            .min_value(-5_000_000)
++            .max_value(5_000_000),
++    );
++    let session = auto_session(draw_expiry(&tc));
++    assert_eq!(copilot_auto::plan(None, now), Plan::Acquire);
++    let fresh = session
++        .expires_at_ms
++        .is_none_or(|expires| expires - now > copilot_auto::REFRESH_MARGIN_MS);
++    match copilot_auto::plan(Some(&session), now) {
++        Plan::Reuse(reused) => {
++            assert!(fresh, "reused a session due for refresh");
++            assert_eq!(reused, session);
++        }
++        Plan::Refresh(stale) => {
++            assert!(!fresh, "refreshed a fresh session");
++            assert_eq!(stale, session);
++        }
++        Plan::Acquire => panic!("acquired with a session cached"),
++    }
++}
++
++#[hegel::test]
++fn test_copilot_auto_failed_refresh_never_reuses_an_expired_session(tc: TestCase) {
++    let now: i64 = tc.draw(
++        gs::integers::<i64>()
++            .min_value(-5_000_000)
++            .max_value(5_000_000),
++    );
++    let stale = auto_session(draw_expiry(&tc));
++    let failure = tc.draw(gs::sampled_from(vec![
++        SessionFailure::Rejected,
++        SessionFailure::Unsupported,
++        SessionFailure::Other,
++    ]));
++    let expired = stale.expires_at_ms.is_some_and(|expires| expires <= now);
++    let fallback = copilot_auto::after_failed_refresh(&stale, failure, now);
++    match failure {
++        SessionFailure::Rejected => assert_eq!(fallback, Fallback::Acquire),
++        SessionFailure::Unsupported => assert_eq!(fallback, Fallback::Unavailable),
++        SessionFailure::Other if expired => assert_eq!(fallback, Fallback::Acquire),
++        SessionFailure::Other => assert_eq!(fallback, Fallback::Reuse),
++    }
++}
++
++#[hegel::test]
++fn test_copilot_auto_session_follows_the_server_choice(tc: TestCase) {
++    let token: String = tc.draw(gs::text().max_size(8));
++    let selected: Option<String> = tc
++        .draw(gs::booleans())
++        .then(|| tc.draw(gs::text().max_size(6)));
++    let available: Vec<String> = tc.draw(gs::vecs(gs::text().max_size(6)).max_size(4));
++    let expires_at: i64 = tc.draw(
++        gs::integers::<i64>()
++            .min_value(-10)
++            .max_value(4_000_000_000),
++    );
++    let mut body = serde_json::json!({
++        "session_token": token,
++        "available_models": available,
++        "expires_at": expires_at,
++    });
++    if let Some(selected) = &selected {
++        body["selected_model"] = serde_json::json!(selected);
++    }
++    let expected_model = selected
++        .clone()
++        .filter(|m| !m.is_empty())
++        .or_else(|| available.iter().find(|m| !m.is_empty()).cloned());
++    match copilot_auto::parse_session(&body) {
++        Some(session) => {
++            assert!(!token.trim().is_empty(), "accepted a blank token");
++            assert_eq!(session.token, token);
++            assert_eq!(Some(session.server_pick.clone()), expected_model);
++            assert_eq!(
++                session.expires_at_ms,
++                (expires_at > 0).then(|| expires_at * 1000)
++            );
++        }
++        None => assert!(
++            token.trim().is_empty() || expected_model.is_none(),
++            "rejected a usable session"
++        ),
++    }
++}
++
++fn renewal_access(api_base: &str) -> RenewalAccess {
++    RenewalAccess {
++        api_base: api_base.into(),
++        bearer: "bearer".to_string().into(),
++    }
++}
++
++fn session_expiring(token: &str, expires_at_ms: i64) -> AutoSession {
++    AutoSession {
++        token: token.into(),
++        ..auto_session(Some(expires_at_ms))
++    }
++}
++
++#[derive(Clone, Debug, PartialEq)]
++struct ConversationModel {
++    token: String,
++    expires: i64,
++    prepared: bool,
++}
++
++struct ConversationsModel {
++    capacity: usize,
++    entries: Vec<(SessionKey, ConversationModel)>,
++}
++
++impl ConversationsModel {
++    fn position(&self, key: &SessionKey) -> Option<usize> {
++        self.entries.iter().position(|(k, _)| k == key)
++    }
++
++    fn peek(&self, key: &SessionKey) -> Option<&ConversationModel> {
++        self.position(key).map(|i| &self.entries[i].1)
++    }
++
++    fn get(&mut self, key: &SessionKey) -> Option<ConversationModel> {
++        let entry = self.entries.remove(self.position(key)?);
++        self.entries.push(entry.clone());
++        Some(entry.1)
++    }
++
++    fn put(&mut self, key: SessionKey, conversation: ConversationModel) {
++        match self.position(&key) {
++            Some(i) => {
++                self.entries.remove(i);
++            }
++            None if self.entries.len() == self.capacity => {
++                self.entries.remove(0);
++            }
++            None => {}
++        }
++        self.entries.push((key, conversation));
++    }
++
++    fn forget(&mut self, key: &SessionKey) {
++        if let Some(i) = self.position(key) {
++            self.entries.remove(i);
++        }
++    }
++
++    fn due(&self, now: i64) -> HashSet<SessionKey> {
++        self.entries
++            .iter()
++            .filter(|(_, c)| {
++                c.prepared && !copilot_auto::is_fresh(&session_expiring("", c.expires), now)
++            })
++            .map(|(key, _)| key.clone())
++            .collect()
++    }
++}
++
++fn same_conversation(real: Option<&Conversation>, model: Option<&ConversationModel>) -> bool {
++    match (real, model) {
++        (None, None) => true,
++        (Some(real), Some(model)) => {
++            real.session().token == model.token
++                && real.session().expires_at_ms == Some(model.expires)
++                && copilot_auto::needs_keep_hot(real, i64::MAX) == model.prepared
++        }
++        _ => false,
++    }
++}
++
++#[hegel::test]
++fn test_copilot_auto_conversation_cache_stays_bounded(tc: TestCase) {
++    let capacity: usize = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
++    let ops: Vec<(u8, u8, u8, u8, i64)> = tc.draw(gs::vecs(gs::tuples!(
++        gs::integers::<u8>().min_value(0).max_value(1),
++        gs::integers::<u8>().min_value(0).max_value(2),
++        gs::integers::<u8>().min_value(0).max_value(5),
++        gs::integers::<u8>(),
++        gs::integers::<i64>().min_value(0).max_value(1_200_000)
++    )));
++    let mut conversations = Conversations::with_capacity(capacity);
++    let mut model = ConversationsModel {
++        capacity: capacity.max(1),
++        entries: Vec::new(),
++    };
++    let mut reads: Vec<(SessionKey, Option<String>)> = Vec::new();
++    let mut snapshots: Vec<(SessionKey, String)> = Vec::new();
++    let key = |account: u8, conversation: u8| {
++        let conversation = format!("conv-{conversation}");
++        SessionKey::new(
++            &format!("acct-{account}"),
++            (conversation != "conv-0").then_some(conversation.as_str()),
++        )
++    };
++    let prepared = |token: &str, expires: i64| {
++        let real = Conversation::prepared(
++            session_expiring(token, expires),
++            "model".into(),
++            renewal_access("http://copilot"),
++        );
++        let model = ConversationModel {
++            token: token.into(),
++            expires,
++            prepared: true,
++        };
++        (real, model)
++    };
++    for (i, (account, conversation, op, pick, time)) in ops.into_iter().enumerate() {
++        let k = key(account, conversation);
++        match op {
++            0 => {
++                conversations.forget(&k);
++                model.forget(&k);
++                assert!(
++                    conversations.get(&k).is_none(),
++                    "a forgotten key returned a conversation"
++                );
++            }
++            1 => {
++                let (real, expected) = prepared(&format!("token-{i}"), time);
++                conversations.put(k.clone(), real);
++                model.put(k, expected);
++            }
++            2 => {
++                let real = conversations.get(&k);
++                let expected = model.get(&k);
++                assert!(same_conversation(real.as_ref(), expected.as_ref()));
++                reads.push((k, real.map(|c| c.session().token.clone())));
++            }
++            3 => {
++                let (read_key, observed) = match reads.len() {
++                    0 => (k.clone(), model.peek(&k).map(|c| c.token.clone())),
++                    n => reads[pick as usize % n].clone(),
++                };
++                let (real, committed) = prepared(&format!("committed-{i}"), time);
++                let expected =
++                    model.peek(&read_key).map(|c| c.token.as_str()) == observed.as_deref();
++                let stored =
++                    conversations.commit_prepared(read_key.clone(), observed.as_deref(), real);
++                assert_eq!(
++                    stored, expected,
++                    "stored over a session the turn did not observe"
++                );
++                if expected {
++                    model.put(read_key, committed);
++                }
++            }
++            4 => {
++                let due = conversations.due_for_keep_hot(time);
++                assert_eq!(due.len(), due.iter().collect::<HashSet<_>>().len());
++                assert_eq!(due.iter().cloned().collect::<HashSet<_>>(), model.due(time));
++                for due_key in due {
++                    let current = conversations.peek_due(&due_key, time);
++                    assert!(same_conversation(current.as_ref(), model.peek(&due_key)));
++                    snapshots.push((due_key, current.unwrap().session().token.clone()));
++                }
++                if !model.due(time).contains(&k) {
++                    assert!(conversations.peek_due(&k, time).is_none());
++                }
++            }
++            _ => {
++                let (snapshot_key, renewed) = match snapshots.len() {
++                    0 => (k.clone(), "absent".to_string()),
++                    n => snapshots[pick as usize % n].clone(),
++                };
++                let token = format!("renewed-{i}");
++                let expected = model
++                    .peek(&snapshot_key)
++                    .is_some_and(|c| c.token == renewed);
++                let replaced = conversations.replace_session(
++                    &snapshot_key,
++                    &renewed,
++                    session_expiring(&token, time),
++                );
++                assert_eq!(replaced, expected, "renewed a session it did not observe");
++                if expected {
++                    let position = model.position(&snapshot_key).unwrap();
++                    model.entries[position].1 = ConversationModel {
++                        token,
++                        expires: time,
++                        prepared: false,
++                    };
++                }
++            }
++        }
++        assert_eq!(conversations.len(), model.entries.len());
++        assert!(
++            conversations.len() <= capacity.max(1),
++            "cache exceeded its capacity"
++        );
++        let due: HashSet<SessionKey> = conversations
++            .due_for_keep_hot(i64::MAX)
++            .into_iter()
++            .collect();
++        assert_eq!(due, model.due(i64::MAX), "a session's turn state drifted");
++    }
++    let keys: Vec<SessionKey> = model.entries.iter().map(|(k, _)| k.clone()).collect();
++    for k in keys {
++        let real = conversations.get(&k);
++        assert!(same_conversation(real.as_ref(), model.get(&k).as_ref()));
++        assert_eq!(
++            real.map(|c| (c.model, c.access)),
++            Some(("model".to_string(), renewal_access("http://copilot")))
++        );
++    }
++}
++
++#[hegel::test]
++fn test_copilot_auto_reserve_renewal_touches_only_the_observed_reserve(tc: TestCase) {
++    let ops: Vec<(u8, u8, u8, u8, i64)> = tc.draw(gs::vecs(gs::tuples!(
++        gs::integers::<u8>().min_value(0).max_value(1),
++        gs::integers::<u8>().min_value(0).max_value(3),
++        gs::integers::<u8>().min_value(0).max_value(1),
++        gs::integers::<u8>(),
++        gs::integers::<i64>().min_value(0).max_value(1_200_000)
++    )));
++    let mut reserves = Reserves::default();
++    let mut model: HashMap<String, (usize, String, i64, String)> = HashMap::new();
++    let mut snapshots: Vec<(String, Arc<Reserve>, usize)> = Vec::new();
++    let mut publications = 0;
++    let fresh =
++        |expires: i64, now: i64| copilot_auto::is_fresh(&session_expiring("", expires), now);
++    for (i, (account, op, token, pick, time)) in ops.into_iter().enumerate() {
++        let account = format!("acct-{account}");
++        match op {
++            0 => {
++                let token = format!("token-{token}");
++                let base = format!("http://base-{i}");
++                let reserve = Reserve {
++                    session: session_expiring(&token, time),
++                    access: renewal_access(&base),
++                };
++                reserves.install(account.clone(), reserve);
++                publications += 1;
++                model.insert(account, (publications, token, time, base));
++            }
++            1 => {
++                let taken = reserves.take_fresh(&account, time);
++                let expected = model
++                    .remove(&account)
++                    .filter(|(_, _, expires, _)| fresh(*expires, time));
++                assert_eq!(
++                    taken.map(|s| (s.token, s.expires_at_ms)),
++                    expected.map(|(_, token, expires, _)| (token, Some(expires)))
++                );
++            }
++            2 => {
++                let stale = reserves.stale(time);
++                let expected: HashSet<&String> = model
++                    .iter()
++                    .filter(|(_, (_, _, expires, _))| !fresh(*expires, time))
++                    .map(|(account, _)| account)
++                    .collect();
++                assert_eq!(
++                    stale.iter().map(|(a, _)| a).collect::<HashSet<_>>(),
++                    expected
++                );
++                for (account, observed) in stale {
++                    let (publication, token, _, _) = &model[&account];
++                    assert_eq!(&observed.session.token, token);
++                    snapshots.push((account, observed, *publication));
++                }
++            }
++            _ => {
++                if snapshots.is_empty() {
++                    continue;
++                }
++                let (account, observed, publication) =
++                    snapshots[pick as usize / 2 % snapshots.len()].clone();
++                let next = (pick % 2 == 0).then(|| session_expiring(&format!("renewed-{i}"), time));
++                let expected = model.get(&account).is_some_and(|(p, ..)| *p == publication);
++                let changed = reserves.replace_if_current(&account, &observed, next.clone());
++                assert_eq!(
++                    changed, expected,
++                    "settled into a reserve it did not observe"
++                );
++                if expected {
++                    match next {
++                        Some(session) => {
++                            publications += 1;
++                            let base = observed.access.api_base.clone();
++                            model.insert(account, (publications, session.token, time, base));
++                        }
++                        None => {
++                            model.remove(&account);
++                        }
++                    }
++                }
++            }
++        }
++        let held: HashMap<String, (String, Option<i64>, String)> = reserves
++            .stale(i64::MAX)
++            .into_iter()
++            .map(|(account, r)| {
++                let held = (
++                    r.session.token.clone(),
++                    r.session.expires_at_ms,
++                    r.access.api_base.clone(),
++                );
++                (account, held)
++            })
++            .collect();
++        let expected: HashMap<String, (String, Option<i64>, String)> = model
++            .iter()
++            .map(|(account, (_, token, expires, base))| {
++                (
++                    account.clone(),
++                    (token.clone(), Some(*expires), base.clone()),
++                )
++            })
++            .collect();
++        assert_eq!(held, expected);
++    }
++}
++
++#[hegel::test]
++fn test_copilot_auto_model_list_is_stale_on_error(tc: TestCase) {
++    let ttl = copilot_auto::META_TTL_MS;
++    let ops: Vec<(u8, u8, u8, i64)> = tc.draw(gs::vecs(gs::tuples!(
++        gs::integers::<u8>().min_value(0).max_value(1),
++        gs::integers::<u8>().min_value(0).max_value(2),
++        gs::integers::<u8>(),
++        gs::integers::<i64>().min_value(0).max_value(2 * ttl)
++    )));
++    let mut lists = ModelLists::default();
++    let mut model: HashMap<String, (Option<(i64, Vec<ModelMeta>)>, u64)> = HashMap::new();
++    let mut tickets = Vec::new();
++    let mut now = 0;
++    for (i, (account, op, pick, delta)) in ops.into_iter().enumerate() {
++        now += delta;
++        let account = format!("acct-{account}");
++        let (last_ok, attempts) = model.get(&account).cloned().unwrap_or_default();
++        let held = last_ok.clone().map(|(_, list)| list).unwrap_or_default();
++        let fresh = last_ok.as_ref().is_some_and(|(at, _)| now - at < ttl);
++        match op {
++            0 => match lists.read(&account, now) {
++                ListRead::Fresh(models) => {
++                    assert!(fresh, "served a list past its TTL, or one never fetched");
++                    assert_eq!(*models, held);
++                }
++                ListRead::Due(ticket) => {
++                    assert!(!fresh, "refetched an unexpired list");
++                    tickets.push((account, ticket, attempts));
++                }
++            },
++            1 => {
++                let fetched = match pick % 3 {
++                    0 => Err(()),
++                    1 => Ok(Vec::new()),
++                    _ => Ok(vec![ModelMeta {
++                        id: format!("m{i}"),
++                        vendor: "v".into(),
++                        vision: false,
++                        endpoints: None,
++                    }]),
++                };
++                let returned = lists.settle(&account, now, fetched.clone());
++                let entry = model.entry(account).or_default();
++                entry.1 += 1;
++                if let Ok(list) = fetched {
++                    entry.0 = Some((now, list));
++                }
++                let expected = entry.0.clone().map(|(_, list)| list).unwrap_or_default();
++                assert_eq!(*returned, expected, "a failed fetch replaced the list");
++            }
++            _ => {
++                if tickets.is_empty() {
++                    continue;
++                }
++                let (account, ticket, issued_at) = tickets[pick as usize % tickets.len()].clone();
++                let (last_ok, attempts) = model.get(&account).cloned().unwrap_or_default();
++                let expected = (attempts > issued_at)
++                    .then(|| last_ok.map(|(_, list)| list).unwrap_or_default());
++                assert_eq!(
++                    lists
++                        .settled_since(&account, ticket)
++                        .map(|list| (*list).clone()),
++                    expected
++                );
++            }
++        }
++    }
++}
++
++#[hegel::test]
++fn test_copilot_auto_choice_overrides_only_what_cannot_serve(tc: TestCase) {
++    let names = ["m0", "m1", "m2", "m3", "m4"];
++    let indexes: Vec<usize> = tc.draw(
++        gs::vecs(gs::integers::<usize>().min_value(0).max_value(4))
++            .min_size(1)
++            .max_size(4),
++    );
++    let available: Vec<String> = indexes.iter().map(|i| names[*i].to_string()).collect();
++    let pick = available[tc.draw(
++        gs::integers::<usize>()
++            .min_value(0)
++            .max_value(available.len() - 1),
++    )]
++    .clone();
++    let traits: Vec<(bool, u8, bool)> = tc.draw(
++        gs::vecs(gs::tuples!(
++            gs::booleans(),
++            gs::integers::<u8>().min_value(0).max_value(3),
++            gs::booleans()
++        ))
++        .min_size(5)
++        .max_size(5),
++    );
++    let known: Vec<ModelMeta> = names
++        .iter()
++        .zip(&traits)
++        .filter(|(_, (listed, _, _))| *listed)
++        .map(|(id, (_, endpoints, vision))| ModelMeta {
++            id: id.to_string(),
++            vendor: "v".into(),
++            vision: *vision,
++            endpoints: match endpoints {
++                0 => None,
++                1 => Some(vec!["/chat/completions".into()]),
++                2 => Some(vec!["/responses".into()]),
++                _ => Some(vec!["/chat/completions".into(), "/responses".into()]),
++            },
++        })
++        .collect();
++    let endpoint: Option<ListedEndpoint> = tc.draw(gs::sampled_from(vec![
++        None,
++        Some(ListedEndpoint::ChatCompletions),
++        Some(ListedEndpoint::Responses),
++    ]));
++    let has_image: bool = tc.draw(gs::booleans());
++    let needs = RequestNeeds::new(endpoint, has_image);
++    let previous: Option<String> = tc
++        .draw(gs::booleans())
++        .then(|| names[tc.draw(gs::integers::<usize>().min_value(0).max_value(4))].to_string());
++    let session = AutoSession {
++        token: "t".into(),
++        server_pick: pick.clone(),
++        available_models: available.clone(),
++        expires_at_ms: None,
++        discount: None,
++    };
++    let meta = |id: &str| known.iter().find(|m| m.id == id);
++    let out = |id: &str| copilot_auto::ruled_out(meta(id), needs);
++    if endpoint.is_none() {
++        for id in names {
++            let vision_veto = has_image && meta(id).is_some_and(|m| !m.vision);
++            assert_eq!(out(id), vision_veto, "an unlisted endpoint ruled {id} out");
++        }
++    }
++    let (model, reason) =
++        copilot_auto::choose_for_request(&session, previous.as_deref(), &known, needs);
++    assert!(
++        model == pick || available.contains(&model),
++        "sent a model the session does not offer"
++    );
++    match previous
++        .as_deref()
++        .filter(|p| available.iter().any(|m| m == p) && !out(p))
++    {
++        Some(kept) => assert_eq!(model, kept, "dropped a usable conversation model"),
++        None if !out(&pick) => {
++            assert_eq!((model.as_str(), reason), (pick.as_str(), Reason::Server))
++        }
++        None => match available.iter().find(|m| !out(m)) {
++            Some(first) => {
++                assert_eq!(&model, first, "not the first offered model that can serve");
++                assert!(matches!(
++                    reason,
++                    Reason::EndpointOverride | Reason::VisionOverride
++                ));
++            }
++            None => assert_eq!((model.as_str(), reason), (pick.as_str(), Reason::Server)),
++        },
++    }
++}
++
++#[hegel::test]
++fn test_copilot_auto_catalog_entry_is_conservative(tc: TestCase) {
++    let limits: Vec<(i64, i64, i64)> = tc.draw(
++        gs::vecs(gs::tuples!(
++            gs::integers::<i64>().min_value(1).max_value(2_000_000),
++            gs::integers::<i64>().min_value(1).max_value(2_000_000),
++            gs::integers::<i64>().min_value(1).max_value(200_000)
++        ))
++        .max_size(6),
++    );
++    let models: Vec<ModelInfo> = limits
++        .iter()
++        .enumerate()
++        .map(|(i, (context, input, output))| ModelInfo {
++            id: format!("model-{i}"),
++            name: format!("Model {i}"),
++            context: *context,
++            input: *input,
++            output: *output,
++        })
++        .collect();
++    let admitted_indexes: Vec<usize> =
++        tc.draw(gs::vecs(gs::integers::<usize>().min_value(0).max_value(8)).max_size(4));
++    let admitted: Vec<String> = admitted_indexes
++        .iter()
++        .map(|i| format!("model-{i}"))
++        .collect();
++    let catalog = copilot_auto::with_auto_entry(models.clone(), &admitted);
++    let candidates: Vec<&ModelInfo> = models.iter().filter(|m| admitted.contains(&m.id)).collect();
++    for model in &models {
++        assert!(
++            catalog.iter().any(|m| m.id == model.id),
++            "an entry was dropped"
++        );
++    }
++    let autos: Vec<&ModelInfo> = catalog.iter().filter(|m| m.id == "auto").collect();
++    if candidates.is_empty() {
++        assert!(autos.is_empty(), "auto listed with no admitted model");
++        assert_eq!(catalog.len(), models.len());
++        return;
++    }
++    assert_eq!(autos.len(), 1);
++    for model in &candidates {
++        assert!(autos[0].context <= model.context);
++        assert!(autos[0].input <= model.input);
++        assert!(autos[0].output <= model.output);
++    }
++    assert!(candidates.iter().any(|m| m.context == autos[0].context));
++    assert_eq!(catalog.len(), models.len() + 1);
++    assert!(catalog.windows(2).all(|pair| pair[0].id <= pair[1].id));
++    let again = copilot_auto::with_auto_entry(catalog.clone(), &admitted);
++    assert_eq!(
++        again.len(),
++        catalog.len(),
++        "adding auto twice changes nothing"
++    );
++}

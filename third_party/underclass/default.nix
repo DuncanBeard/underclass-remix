@@ -32,7 +32,7 @@ underclass.overrideAttrs (old: {
     imageTag = "${upstreamRev}-remix.${toString revision}";
   };
   meta = old.meta // {
-    description = "underclass with Copilot System One support (upstream plus remix patches)";
+    description = "underclass with Copilot System One and auto mode support (upstream plus remix patches)";
     homepage = "https://github.com/DuncanBeard/underclass-remix";
   };
 })
