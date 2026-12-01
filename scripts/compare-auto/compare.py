@@ -3,20 +3,16 @@
 
     compare.py mock [--cli BIN] [--vscode BIN] [--hybrid BIN]   > mock.json
     compare.py live [--cli BIN] [--vscode BIN] [--hybrid BIN]   > live.json   (`gh auth token`; real Copilot)
-
-Each build runs as a black box: a fresh data dir, one Copilot account (plus a Codex account so a
-request can make a second attempt), and `UNDERCLASS_COPILOT_UPSTREAM` pointed at upstream.py,
-which logs every upstream call. A request's upstream calls are the ones that started while it was
-in flight: those that ended before its chat call started held it up ("blocking"); the rest ran in
-the background.
 """
-import argparse, concurrent.futures, http.client, json, os, socket, sqlite3, statistics, subprocess, sys
+import argparse, collections, concurrent.futures, http.client, json, os, socket, sqlite3, statistics, subprocess, sys
 import tempfile, time, urllib.request
 
 sys.path.insert(0, os.path.dirname(__file__))
 import upstream  # noqa: E402
 
 PROXY_KEY = "bench-key"
+REFRESH_MARGIN_S = 300
+EXPIRY_LEAD_S = 6
 
 
 def free_port():
@@ -88,7 +84,6 @@ class Underclass:
                 os.remove(f"{self.work}/data/{name}")
 
     def post(self, route, body):
-        """(status, total ms, response model, response body)"""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
         payload = json.dumps(body)
         started = time.time()
@@ -117,40 +112,31 @@ def calls():
         return list(upstream.LOG)
 
 
-def reset_upstream(**config):
+def reset_upstream(**scenario):
     with upstream.LOCK:
         upstream.LOG.clear()
-    upstream.SESSIONS.clear()
-    upstream.ISSUED.clear()
-    upstream.REVOKED.clear()
-    upstream.CONFIG.update({"session_lifetime_s": 3600, "revoke_first_for": [], "unsupported_for": [],
-                            "selected": "gpt-auto-pick"})
-    upstream.CONFIG.update(config)
+    upstream.MOCK_SESSIONS.reset()
+    upstream.CONFIG.update(upstream.SCENARIO_DEFAULTS, **scenario)
 
 
-SLACK_S = 0.025  # local processing allowed between one upstream call and the next on a path
+CHAINED_CALL_GAP_S = 0.025
 
 
-def attribute(result, log):
-    """Annotates a request with the upstream calls made on its behalf.
-
-    The blocking calls are the critical path: walking back from the final chat call, each step
-    is the latest call that ended just before the current one started. Everything else that
-    started while the request was in flight ran in the background (or concurrently)."""
+def attribute_upstream_calls(result, log):
     window = [c for c in log if result["start"] <= c["start"] <= result["end"]]
     chats = [c for c in window if c["path"] in ("/chat/completions", "/responses")]
     final = max(chats, key=lambda c: c["start"]) if chats else None
-    path, cursor = [], final["start"] if final else result["end"]
+    inferred_blocking, cursor = [], final["start"] if final else result["end"]
     while True:
-        previous = [c for c in window if c is not final and c not in path
-                    and cursor - SLACK_S <= c["end"] <= cursor + 0.001]
+        previous = [c for c in window if c is not final and c not in inferred_blocking
+                    and cursor - CHAINED_CALL_GAP_S <= c["end"] <= cursor + 0.001]
         if not previous:
             break
         step = max(previous, key=lambda c: c["end"])
-        path.append(step)
+        inferred_blocking.append(step)
         cursor = step["start"]
-    path.reverse()
-    background = [c for c in window if c is not final and c not in path]
+    inferred_blocking.reverse()
+    background = [c for c in window if c is not final and c not in inferred_blocking]
     describe = lambda c: f'{c["method"]} {c["path"]}' + (" +token" if c["session"] else "") + (
         "" if c["has_body"] or c["method"] == "GET" else " (no body)") + (
         f' [{c["status"]}]' if c["status"] != 200 else "")
@@ -160,8 +146,8 @@ def attribute(result, log):
         chat_models=[c["model"] for c in chats],
         chat_sessions=[c["session"] for c in chats],
         chat_ms=final_ms,
-        blocking=[describe(c) for c in path],
-        blocking_ms=round(sum((c["end"] - c["start"]) * 1000 for c in path), 1),
+        blocking=[describe(c) for c in inferred_blocking],
+        blocking_ms=round(sum((c["end"] - c["start"]) * 1000 for c in inferred_blocking), 1),
         background=[describe(c) for c in background],
     )
     result["overhead_ms"] = round(result["ms"] - final_ms, 1)
@@ -190,7 +176,7 @@ def run_requests(server, plan):
         time.sleep(0.05)
     time.sleep(0.5)
     log = calls()
-    return [attribute(r, log) for r in out]
+    return [attribute_upstream_calls(r, log) for r in out]
 
 
 def boot(binary, bearer, env=None, settle=1.5):
@@ -219,17 +205,19 @@ def burst(server, conversation, n, route, body_for):
     }
 
 
+Build = collections.namedtuple("Build", "name binary env")
+
+
 def variants(binaries, router=True):
-    """(name, binary, env) for each build given; the VS Code build also runs with its router."""
     out = []
     if binaries.get("cli"):
-        out.append(("cli", binaries["cli"], {}))
+        out.append(Build("cli", binaries["cli"], env={}))
     if binaries.get("vscode"):
-        out.append(("vscode", binaries["vscode"], {}))
+        out.append(Build("vscode", binaries["vscode"], env={}))
         if router:
-            out.append(("vscode+router", binaries["vscode"], {"UNDERCLASS_COPILOT_AUTO_ROUTER": "1"}))
+            out.append(Build("vscode+router", binaries["vscode"], env={"UNDERCLASS_COPILOT_AUTO_ROUTER": "1"}))
     if binaries.get("hybrid"):
-        out.append(("hybrid", binaries["hybrid"], {}))
+        out.append(Build("hybrid", binaries["hybrid"], env={}))
     return out
 
 
@@ -270,18 +258,18 @@ def mock_suite(binaries):
                              lambda i: responses("burst-conv", "hi"))
         server.stop()
 
-        # 306 s is six seconds more than the 300 s refresh margin.
-        reset_upstream(session_lifetime_s=306)
+        reset_upstream(session_lifetime_s=REFRESH_MARGIN_S + EXPIRY_LEAD_S)
         expiry_env = dict(env, UNDERCLASS_COPILOT_AUTO_KEEP_HOT_MS="1000")
         server, _ = boot(binary, bearer + "-exp", expiry_env, settle=0.5)
         with upstream.LOCK:
             upstream.LOG.clear()
         first_exp = server.post("/v1/responses", responses("expiry", "hi"))
-        time.sleep(7)
+        time.sleep(EXPIRY_LEAD_S + 1)
         second_exp = server.post("/v1/responses", responses("expiry", "again"))
         time.sleep(0.3)
         log = calls()
-        expiry = [attribute(dict(first_exp, label="t=0"), log), attribute(dict(second_exp, label="t=7s"), log)]
+        expiry = [attribute_upstream_calls(dict(first_exp, label="t=0"), log),
+                  attribute_upstream_calls(dict(second_exp, label=f"t={EXPIRY_LEAD_S + 1}s"), log)]
         between = [f'{c["method"]} {c["path"]}' + (" +token" if c["session"] else "")
                    for c in log if first_exp["end"] < c["start"] < second_exp["start"]]
         server.stop()
@@ -390,5 +378,5 @@ if __name__ == "__main__":
         print(json.dumps(mock_suite(binaries), indent=1, default=str))
     else:
         raw = live_suite(binaries, router=not args.no_router)
-        json.dump(raw, open("live-raw.json", "w"), indent=1, default=str)  # in the working directory
+        json.dump(raw, open("live-raw.json", "w"), indent=1, default=str)
         print(json.dumps(summarize_live(raw), indent=1, default=str))

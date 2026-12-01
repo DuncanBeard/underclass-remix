@@ -97,19 +97,24 @@ no body. The CLI does this. The answer is a new token and a new expiry.
 2. **Resolution.** A new `Backend::prepare_request` hook runs once per attempt. It takes the
    conversation's session, or the account's reserve for a new conversation. It refreshes the
    session if it has gone stale. Then it chooses the model, rewrites `model`, and adds
-   `Copilot-Session-Token`. System One requests are left alone. A `Backend::warm_up` hook fetches
-   the reserve and the model list at boot, so the first conversation waits for neither.
+   `Copilot-Session-Token`. System One requests are left alone. At boot, `CopilotBackend::warm_up`
+   fetches each account's reserve and model list, so the first conversation waits for neither.
+   Every session a request is prepared with is then kept hot in the background, including one it
+   acquired or refreshed itself. A session that keep-hot renewed is not renewed again until a
+   request uses it.
 3. **Failures.** A refused session cools only `auto` on that account, the way System One refusals
    do. A 404 or 403 is not a reason to call the credential bad. A network error or 5xx counts as
    transient.
 4. **A token Copilot stops honouring** comes back as a 401 on the chat request.
    `Backend::request_rejected` drops the session before the proxy's one same-account retry, so the
-   retry acquires a new session instead of marking the account `auth_error`.
+   retry acquires a new session instead of marking the account `auth_error`. A concurrent request
+   in the same conversation that read the session before the drop does not store it back.
 5. **Accounting and logging.** Usage rows, logs, and the request ring buffer record the model that
    answered. Model cooldowns stay on `auto`, which is what the pool routes by. The resolution is
    also logged as `request.model_resolved` and `copilot.auto_selected` (with the reason: `server`,
    `continuity`, `endpoint_override`, or `vision_override`). Session tokens and bearers are never
-   logged. The `Debug` output of `AutoSession` and `Conversation` redacts them.
+   logged. Bearers are held in a `Bearer` type whose `Debug` prints `<redacted>`, and the `Debug`
+   output of `AutoSession` redacts its session token.
 
 ## Live verification (2026-12-01)
 

@@ -8,22 +8,32 @@ Either way every call is logged (method, path, status, start/end, request model,
 `Copilot-Session-Token` was sent, and a short id for that token) and served at GET /__calls.
 POST /__reset clears the log. No credential, header value, or body is ever logged.
 """
-import argparse, hashlib, http.client, http.server, json, ssl, sys, threading, time
+import argparse, collections, hashlib, http.client, http.server, json, ssl, sys, threading, time
 
 LOG, LOCK = [], threading.Lock()
-SESSIONS = {}  # mock: session token -> {"bearer", "n", "expires"}
-ISSUED = {}  # mock: bearer -> sessions issued
-REVOKED = set()  # mock: bearers whose first session used on chat was refused
-CONFIG = {
-    # Latencies measured live on 2026-12-01 (median, ms), so the mock's timing is realistic.
-    "latency_ms": {"session": 180, "intent": 230, "models": 250, "chat": 450},
+LIVE_MEDIAN_LATENCY_MS = {"session": 180, "intent": 230, "models": 250, "chat": 450}
+SCENARIO_DEFAULTS = {
     "session_lifetime_s": 3600,
-    # Bearers whose first session used on chat is refused (401), and bearers for which
-    # /models/session is 404.
     "revoke_first_for": [],
     "unsupported_for": [],
     "selected": "gpt-auto-pick",
 }
+CONFIG = {"latency_ms": LIVE_MEDIAN_LATENCY_MS, **SCENARIO_DEFAULTS}
+
+IssuedSession = collections.namedtuple("IssuedSession", "bearer expires")
+
+
+class MockSessions:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.by_token = {}
+        self.count_by_bearer = {}
+        self.revoked_bearers = set()
+
+
+MOCK_SESSIONS = MockSessions()
 
 
 def token_id(value):
@@ -36,12 +46,12 @@ def record(entry):
 
 
 AVAILABLE = ["gpt-auto-alt", "gpt-auto-pick", "gpt-auto-vision"]
+MockModel = collections.namedtuple("MockModel", "id vendor endpoints vision")
 MODELS = [
-    # (id, vendor, supported_endpoints, vision)
-    ("gpt-auto-alt", "Anthropic", ["/chat/completions", "/v1/messages"], False),
-    ("gpt-auto-pick", "OpenAI", ["/chat/completions", "/responses"], False),
-    ("gpt-auto-vision", "OpenAI", ["/chat/completions", "/responses"], True),
-    ("gpt-direct", "OpenAI", ["/chat/completions", "/responses"], False),
+    MockModel("gpt-auto-alt", vendor="Anthropic", endpoints=["/chat/completions", "/v1/messages"], vision=False),
+    MockModel("gpt-auto-pick", vendor="OpenAI", endpoints=["/chat/completions", "/responses"], vision=False),
+    MockModel("gpt-auto-vision", vendor="OpenAI", endpoints=["/chat/completions", "/responses"], vision=True),
+    MockModel("gpt-direct", vendor="OpenAI", endpoints=["/chat/completions", "/responses"], vision=False),
 ]
 
 
@@ -118,12 +128,12 @@ class Mock(Handler):
             time.sleep(lat["models"] / 1000)
             data = [
                 {
-                    "id": i, "name": i, "vendor": v, "supported_endpoints": e,
-                    "capabilities": {"type": "chat", "supports": {"tool_calls": True, "vision": vis},
+                    "id": m.id, "name": m.id, "vendor": m.vendor, "supported_endpoints": m.endpoints,
+                    "capabilities": {"type": "chat", "supports": {"tool_calls": True, "vision": m.vision},
                                      "limits": {"max_context_window_tokens": 400000,
                                                 "max_prompt_tokens": 272000, "max_output_tokens": 128000}},
                 }
-                for i, v, e, vis in MODELS
+                for m in MODELS
             ]
             self._reply(200, {"data": data})
             return 200, {}
@@ -138,14 +148,14 @@ class Mock(Handler):
             if bearer in CONFIG["unsupported_for"]:
                 self._reply(404, b"404 page not found", "text/plain")
                 return 404, {}
-            if session and (session not in SESSIONS or raw):
+            if session and (session not in MOCK_SESSIONS.by_token or raw):
                 self._reply(401, b"Invalid session token", "text/plain")
                 return 401, {}
-            n = ISSUED.get(bearer, 0) + 1
-            ISSUED[bearer] = n
+            n = MOCK_SESSIONS.count_by_bearer.get(bearer, 0) + 1
+            MOCK_SESSIONS.count_by_bearer[bearer] = n
             token = f"sess-{bearer}-{n}"
             expires = int(time.time()) + CONFIG["session_lifetime_s"]
-            SESSIONS[token] = {"bearer": bearer, "n": n, "expires": expires}
+            MOCK_SESSIONS.by_token[token] = IssuedSession(bearer, expires)
             self._reply(200, {"available_models": AVAILABLE, "selected_model": CONFIG["selected"],
                               "session_token": token, "expires_at": expires,
                               "discounted_costs": {m: 0.1 for m in AVAILABLE}})
@@ -157,11 +167,12 @@ class Mock(Handler):
                 self._reply(400, {"error": {"code": "model_not_supported"}})
                 return 400, {}
             if session:
-                info = SESSIONS.get(session)
-                revoked = info and info["bearer"] in CONFIG["revoke_first_for"] and info["bearer"] not in REVOKED
+                info = MOCK_SESSIONS.by_token.get(session)
+                revoked = (info and info.bearer in CONFIG["revoke_first_for"]
+                           and info.bearer not in MOCK_SESSIONS.revoked_bearers)
                 if revoked:
-                    REVOKED.add(info["bearer"])
-                if not info or revoked or info["expires"] < time.time():
+                    MOCK_SESSIONS.revoked_bearers.add(info.bearer)
+                if not info or revoked or info.expires < time.time():
                     self._reply(401, b"Invalid auto-mode selector", "text/plain")
                     return 401, {}
                 if model not in AVAILABLE:
@@ -181,8 +192,6 @@ class Mock(Handler):
 
 
 class Tap(Handler):
-    """Forwards to real Copilot. Streams responses through unchanged."""
-
     CONTEXT = ssl.create_default_context()
 
     def serve(self, method, raw, session):

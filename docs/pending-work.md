@@ -196,6 +196,14 @@ Next:
    Codex pool, not the requested model, and the proposed surface check would not stop an `auto`
    request, because Codex serves the OpenAI surface. Cover this case in the same fix.
 4. Upstream the change to ghuntley/underclass, with an ADR, after the System One change (item 3).
+5. Left open by the 2026-12-01 comment pass (`/skill:no-comments`):
+   - A failed keep-hot renewal keeps the conversation and retries it every tick, while a failed
+     reserve renewal drops the reserve. Decide whether a conversation should be forgotten too:
+     a revoked or deleted account keeps posting back until its conversations are evicted.
+   - Nothing tests the `warm_up` call in `src/main.rs` (`refresh_copilot_catalogs_on_boot`).
+   - `third_party/underclass/default.nix` lists only 0001 in its patch index. Delete the index,
+     since the directory listing already is one.
+   - `scripts/compare-auto/*-variant.patch` were not swept. They record the measured builds.
 
 Done when: `auto` is verified on an account onboarded through underclass, the probe covers it,
 item 7's reset fix covers `auto`, and upstream carries the change.

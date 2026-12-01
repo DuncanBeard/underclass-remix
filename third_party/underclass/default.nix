@@ -2,8 +2,6 @@
 #
 #   0001-system-one-surface.patch  Serve Copilot's System One classifiers (microsoft-decision-1)
 #                                  on /v1/systemone. See docs/system-one.md.
-#   0002-copilot-auto-mode.patch   Resolve Copilot's `auto` model through its model-session API,
-#                                  as the Copilot CLI and VS Code do. See docs/copilot-auto.md.
 #
 # Patches touch only `src/` and `tests/`, never `Cargo.lock`: `overrideAttrs` keeps upstream's
 # vendored `cargoDeps`, so a patch that changes dependencies would also have to override those.
