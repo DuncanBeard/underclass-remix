@@ -16,26 +16,6 @@ AGENTS.md).
   development machine only the `Ubuntu` distro has Nix; the default distro, `Ubuntu-24.04`, has
   none. Plain `wsl -- ...` expands `$variables` in the outer shell, and Git Bash rewrites `/paths`.
 
-## 1. First image publish
-
-State: CI is green on `main`, but nothing has been published. The `PUBLISH_IMAGE` repository
-variable is unset. The push logic (immutable tags, idempotent re-runs) was tested against a local
-registry, not GHCR. The repository is private, so the plan job builds amd64 only.
-
-Next:
-
-1. Decide the repository visibility with the owner first. Public gets the free arm64 runners,
-   unauthenticated pulls, and unmetered Actions. Before making the repository public, review
-   `docs/system-one.md`, `docs/copilot-auto.md`, and `docs/copilot-auto-comparison.md`. They record
-   probes of Copilot endpoints made with personal and enterprise-seat credentials.
-2. Run `gh variable set PUBLISH_IMAGE -b true`, then `gh workflow run ci.yml`.
-3. Check that `ghcr.io/duncanbeard/underclass-remix:d7a0ccf-remix.5` and `:latest` exist, and that
-   the package is linked to this repository. If it is not linked, link it in the package settings.
-4. Re-run the workflow. The push step must report "already published with this image".
-
-Done when: both tags pull and pass `bash tests/container-smoke.sh <tag>`, and a re-run publishes
-nothing.
-
 ## 2. Bump PRs run CI
 
 State: `bump-upstream.yml` has run only its no-op path (upstream unchanged). The PR path has not
