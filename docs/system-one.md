@@ -1,8 +1,7 @@
 # Copilot System One: Microsoft-Decision-1 (research, 2026-11-30)
 
 What the GitHub Copilot API's classifier ("decision") models are, how they are called, and what that
-means for underclass. These findings back `third_party/underclass/0001-system-one-surface.patch`
-(proposed upstream with its ADR, "System One classifier surface").
+means for underclass. These findings back `third_party/underclass/0001-system-one-surface.patch`.
 
 ## Sources
 

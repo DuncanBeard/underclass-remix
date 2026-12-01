@@ -49,31 +49,6 @@ Next:
 
 Done when: a bump PR opens with its probe status in the body, and `ci.yml` runs on it.
 
-## 3. Upstream the System One change
-
-State: the change is on branch `copilot-systemone` in a local clone of ghuntley/underclass,
-commits `856941c`, `8c6bea4`, and `b072b46` on top of `d7a0ccf`. That branch carries the code, the
-tests, ADR 0028, the README and AGENTS.md lines, and `docs/research/copilot-systemone.md`. It is not
-on GitHub yet. The branch lacks two later changes to this repository's patch (revision 3): the
-Codex reset surface gate (`93936ac`) and the token-rejection classification (`b872d94`). Port both,
-with their tests and contracts, to the branch and its ADR before opening the PR. The patch is then
-again the code-and-tests subset of the branch.
-
-Conflicts to resolve before opening the PR:
-
-- **Work in progress in the upstream checkout** proposes a different
-  `docs/adr/0028-claude-code-copilot-bridge.md` and also changes Copilot's `surfaces()`. Renumber
-  this change's ADR, and rebase it once that work lands.
-- **The contract change.** The branch rewords `failover-bounded-by-accounts`, whose owner is
-  ghuntley: a second 401/403 now goes through `Backend::classify_endpoint`. Call this out in the PR.
-
-Next: push the branch to a fork and open the PR against ghuntley/underclass. When upstream merges
-it, run `scripts/bump-upstream.sh`, delete `third_party/underclass/0001-system-one-surface.patch`,
-and confirm `nix flake check` still passes. The probe's negative control fails at that point, by
-design: switch the probe to a regression check, or remove it with the patch.
-
-Done when: upstream serves `/v1/systemone` and this repository carries no patch for it.
-
 ## 4. Vendored image function
 
 State: `nix/docker.nix` is a copy of `nix/docker.nix` from uncommitted ADR 0027 work in the
@@ -111,7 +86,7 @@ README.md.
 
 ## 6. Open behaviour questions (System One)
 
-These are recorded in the upstream branch's ADR. Act on them when the evidence appears.
+`docs/system-one.md` records the evidence so far. Act on these when new evidence appears.
 
 - **Refusal shape.** Nobody has seen how Copilot refuses an account that may not use the model
   (Copilot Free, or an org policy that disables preview models). The patch cools the model on any
@@ -134,7 +109,7 @@ Next: read `docs/copilot-quota.md` and start at its step 1.
 
 Done when: the spec's own "Done when" holds. Then delete this item.
 
-## 9. A lone account gets no retry after its token refresh (upstream)
+## 9. A lone account gets no retry after its token refresh
 
 State: found on 2026-12-01 while reviewing the System One fixes. In upstream's `proxy::run`, the
 same-account retry after a forced token refresh spends one of the request's
@@ -146,9 +121,8 @@ means the System One token-rejection fix needs a second account in the pool to t
 Evidence: `e2e_systemone_revoked_token_marks_account_auth_error` with its unused Codex account
 removed sees one upstream hit, not two.
 
-Next: the code is upstream's, not patch 0001's. Report it to ghuntley/underclass with that test as
-the repro, or carry a fix as its own patch: do not count the post-refresh retry against the attempt
-budget, and add a one-account test. Then drop the unused Codex account from the e2e test.
+Next: carry the fix here as a patch. Count the post-refresh retry outside the attempt budget, add a
+one-account test, and drop the unused Codex account from the e2e test. Patch 0001 already rewords
+`failover-bounded-by-accounts`, so the fix can go there or in a patch of its own.
 
-Done when: a one-account pool retries once after a token refresh, on the pinned upstream or in a
-patch.
+Done when: a one-account pool retries once after a token refresh.

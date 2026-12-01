@@ -119,8 +119,8 @@ flowchart LR
 - **Patches change only `src/` and `tests/`.** They never touch `Cargo.lock`: `overrideAttrs`
   reuses upstream's vendored Rust dependencies, so a patch that changed them would also have to
   override `cargoDeps`. `scripts/refresh-patches.sh` refuses such a stack.
-- **The patch carries code and tests, not docs.** The ADR and README changes belong to the upstream
-  pull request. Leaving them out means upstream edits to its docs can never break the patch.
+- **The patch carries code and tests, not docs.** This repository's own docs, such as
+  `docs/system-one.md`, describe the patches, so upstream edits to its docs can never break one.
 - **The image function is vendored for now.** `nix/docker.nix` is an unchanged copy of upstream's
   work-in-progress `lib.mkDockerImage` (its ADR 0027). `flake.nix` uses upstream's own function as
   soon as the pinned upstream exports it; delete the copy then.
@@ -200,11 +200,12 @@ in `.patch-work/underclass` and run `git am --continue` there. Then run
 3. Run `scripts/refresh-patches.sh --export`.
 4. Bump `revision` in `nix/publish.json` and commit.
 
-## Upstreaming
+## Upstream stays read-only
 
-The System One change is meant for upstream. When upstream merges it, delete the patch; when
-upstream exports `lib.mkDockerImage`, delete `nix/docker.nix`. This repository then only builds and
-publishes images.
+Nothing goes back to ghuntley/underclass. Every change, including a fix to upstream's own code,
+ships here as a numbered patch and stays here. Each upstream bump re-applies the stack (see
+[Bumping upstream](#bumping-upstream)). If upstream ever exports `lib.mkDockerImage`, delete
+`nix/docker.nix`.
 
 ## License
 
