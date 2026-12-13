@@ -352,11 +352,11 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1793172847,
-        "narHash": "sha256-B8ssdDiI3A/hSJtPj3oMpvDDbHixGZEUyxfORvZM1FI=",
+        "lastModified": 1797143553,
+        "narHash": "sha256-bvj8VW20tt6FDnfFKqlols1PXJp3Ef6T+IieRCAF3vA=",
         "owner": "ghuntley",
         "repo": "underclass",
-        "rev": "d7a0ccf2fb0ee082ce18b561555a6174188c12fb",
+        "rev": "73c4d0f1f05582a279c8b1a394f7eba904f94463",
         "type": "github"
       },
       "original": {
